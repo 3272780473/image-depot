@@ -5,6 +5,11 @@ const positiveInt = (value, fallback) => {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 };
 
+const nonNegativeInt = (value, fallback) => {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+};
+
 const positiveFloat = (value, fallback) => {
   const parsed = Number.parseFloat(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -22,9 +27,10 @@ export const config = Object.freeze({
   firstImageId: positiveInt(process.env.FIRST_IMAGE_ID, 1001),
   webpQuality: Math.min(100, positiveInt(process.env.WEBP_QUALITY, 85)),
   maxImagePixels: positiveInt(process.env.MAX_IMAGE_PIXELS, 60000000),
-  maxInputBytes: positiveInt(process.env.MAX_INPUT_BYTES, 52428800),
+  maxInputBytes: positiveInt(process.env.MAX_INPUT_BYTES, 50 * 1024 * 1024),
   pcMinAspectRatio: positiveFloat(process.env.PC_MIN_ASPECT_RATIO, 1),
   duplicatePhashMaxDistance: boundedInt(process.env.DUPLICATE_PHASH_MAX_DISTANCE, 5, 0, 64),
+  reconciliationIntervalMs: nonNegativeInt(process.env.RECONCILIATION_INTERVAL_MS, 30 * 60 * 1000),
   watchStabilityMs: positiveInt(process.env.WATCH_STABILITY_MS, 1500),
   watchPolling: process.env.WATCH_BACKEND === 'polling',
   watchPollingInterval: positiveInt(process.env.WATCH_POLLING_INTERVAL, 500),
