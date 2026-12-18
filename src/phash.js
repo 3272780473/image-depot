@@ -45,11 +45,13 @@ export function perceptualHashDistance(left, right) {
   if (!/^[a-f0-9]{16}$/i.test(left || '') || !/^[a-f0-9]{16}$/i.test(right || '')) {
     return Number.POSITIVE_INFINITY;
   }
-  let value = BigInt(`0x${left}`) ^ BigInt(`0x${right}`);
   let distance = 0;
-  while (value) {
-    distance += Number(value & 1n);
-    value >>= 1n;
+  for (let index = 0; index < 16; index += 1) {
+    let value = Number.parseInt(left[index], 16) ^ Number.parseInt(right[index], 16);
+    while (value) {
+      distance += value & 1;
+      value >>>= 1;
+    }
   }
   return distance;
 }
