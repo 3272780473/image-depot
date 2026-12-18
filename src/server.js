@@ -18,7 +18,8 @@ function sendJson(response, status, value) {
   response.end(`${JSON.stringify(value)}\n`);
 }
 
-export function createHttpServer(library) {
+export function createHttpServer(library, options = {}) {
+  const imageDirectories = options.directories || directories;
   return http.createServer(async (request, response) => {
     response.setHeader('Access-Control-Allow-Origin', config.corsOrigin);
     response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -54,10 +55,9 @@ export function createHttpServer(library) {
     noCacheHeaders(response);
     try {
       const type = normalizeRequestedType(url.searchParams.get('type') || 'auto', request.headers['user-agent'] || '');
-      // `t` is deliberately not interpreted; callers can append Date.now() to make every URL unique.
       let image = library.pickRandom(type);
       for (let attempt = 0; image && attempt < 3; attempt += 1) {
-        const absolutePath = path.join(directories.root, image.file);
+        const absolutePath = path.join(imageDirectories.root, image.file);
         try {
           await fs.promises.access(absolutePath);
           response.statusCode = 200;
