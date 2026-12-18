@@ -206,17 +206,18 @@ export class ImageLibrary {
           const unchanged = old &&
             old.size === stat.size &&
             old.mtimeMs === stat.mtimeMs &&
-            old.ctimeMs === stat.ctimeMs &&
+            (old.ctimeMs === undefined || old.ctimeMs === stat.ctimeMs) &&
             old.outputSha256 &&
             old.pHash &&
             old.width &&
             old.height;
 
-          // A directory entry plus unchanged stat data is sufficient to retain a
-          // previously validated record. This avoids decoding/hashing all 50k images
-          // on every periodic reconciliation pass.
+          // v1.1 indexes do not store ctimeMs. Trust their prior validation once
+          // when size/mtime still match, then persist ctimeMs for later cheap scans.
+          // A directory entry plus unchanged stat data avoids decoding and hashing
+          // all 50k images on every periodic reconciliation pass.
           if (unchanged) {
-            found.set(key, old);
+            found.set(key, old.ctimeMs === stat.ctimeMs ? old : { ...old, ctimeMs: stat.ctimeMs });
             continue;
           }
 
