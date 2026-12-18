@@ -284,8 +284,8 @@ test('periodically adopts external files and never overlaps reconciliation runs'
     await sharp(svgImage('PE')).webp().toFile(path.join(fixture.directories.pe, '1001.webp'));
     await waitFor(() => fixture.library.manifest.images.length === 2);
     await waitFor(() => calls >= 2);
+    await waitFor(() => fixture.library.getStats().reconciliation.completedRuns >= 3);
     assert.equal(maximumActiveRuns, 1);
-    assert.ok(fixture.library.getStats().reconciliation.completedRuns >= 3);
     assert.deepEqual(fixture.library.getStats().nextIds, { PC: 1002, PE: 1002 });
   } finally {
     await fixture.library.close();
