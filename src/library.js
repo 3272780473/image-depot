@@ -64,7 +64,7 @@ export class ImageLibrary {
   constructor(options = {}) {
     this.config = options.config || config;
     this.directories = options.directories || directories;
-    this.manifest = createEmptyManifest(this.manifest.firstImageId);
+    this.manifest = createEmptyManifest(this.config.firstImageId);
     this.watcher = null;
     this.queue = Promise.resolve();
     this.queued = new Set();
@@ -89,7 +89,7 @@ export class ImageLibrary {
       fs.mkdir(this.directories.pc, { recursive: true }),
       fs.mkdir(this.directories.pe, { recursive: true })
     ]);
-    this.manifest = await readManifest(this.directories.index, this.manifest.firstImageId);
+    this.manifest = await readManifest(this.directories.index, this.config.firstImageId);
 
     this.initializing = true;
     this.watcher = chokidar.watch(this.directories.upload, {
