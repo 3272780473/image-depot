@@ -10,6 +10,11 @@ const positiveFloat = (value, fallback) => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
+const boundedInt = (value, fallback, min, max) => {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
+};
+
 export const config = Object.freeze({
   host: process.env.HOST || '0.0.0.0',
   port: positiveInt(process.env.PORT, 3000),
@@ -19,6 +24,7 @@ export const config = Object.freeze({
   maxImagePixels: positiveInt(process.env.MAX_IMAGE_PIXELS, 60000000),
   maxInputBytes: positiveInt(process.env.MAX_INPUT_BYTES, 52428800),
   pcMinAspectRatio: positiveFloat(process.env.PC_MIN_ASPECT_RATIO, 1),
+  duplicatePhashMaxDistance: boundedInt(process.env.DUPLICATE_PHASH_MAX_DISTANCE, 6, 0, 64),
   watchStabilityMs: positiveInt(process.env.WATCH_STABILITY_MS, 1500),
   watchPolling: process.env.WATCH_BACKEND === 'polling',
   watchPollingInterval: positiveInt(process.env.WATCH_POLLING_INTERVAL, 500),
