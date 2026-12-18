@@ -363,10 +363,12 @@ test('does not process files deeper than the configured UP recursion depth', asy
 
     let acceptedDirectory = fixture.directories.upload;
     let ignoredDirectory = fixture.directories.upload;
-    for (let depth = 1; depth <= 31; depth += 1) {
+    for (let depth = 1; depth <= 30; depth += 1) {
       acceptedDirectory = path.join(acceptedDirectory, `accepted-${depth}`);
-      ignoredDirectory = path.join(ignoredDirectory, `ignored-${depth}`);
       await fs.mkdir(acceptedDirectory, { recursive: true });
+    }
+    for (let depth = 1; depth <= 31; depth += 1) {
+      ignoredDirectory = path.join(ignoredDirectory, `ignored-${depth}`);
       await fs.mkdir(ignoredDirectory, { recursive: true });
     }
     await sharp(svgImage('PC', 9)).png().toFile(path.join(acceptedDirectory, 'accepted.png'));
