@@ -1,0 +1,19 @@
+services:
+  image-depot:
+    image: ${GHCR_IMAGE:?Set GHCR_IMAGE in the .env file}
+    pull_policy: always
+    container_name: image-depot
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      DATA_DIR: /data
+      FIRST_IMAGE_ID: 1001
+      WEBP_QUALITY: 85
+      PC_MIN_ASPECT_RATIO: 1
+      WATCH_BACKEND: auto
+      WATCH_STABILITY_MS: 1500
+    volumes:
+      - ./data:/data

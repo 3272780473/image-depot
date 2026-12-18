@@ -1,0 +1,35 @@
+import path from 'node:path';
+
+const positiveInt = (value, fallback) => {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+const positiveFloat = (value, fallback) => {
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+export const config = Object.freeze({
+  host: process.env.HOST || '0.0.0.0',
+  port: positiveInt(process.env.PORT, 3000),
+  dataDir: path.resolve(process.env.DATA_DIR || './data'),
+  firstImageId: positiveInt(process.env.FIRST_IMAGE_ID, 1001),
+  webpQuality: Math.min(100, positiveInt(process.env.WEBP_QUALITY, 85)),
+  maxImagePixels: positiveInt(process.env.MAX_IMAGE_PIXELS, 60000000),
+  maxInputBytes: positiveInt(process.env.MAX_INPUT_BYTES, 52428800),
+  pcMinAspectRatio: positiveFloat(process.env.PC_MIN_ASPECT_RATIO, 1),
+  watchStabilityMs: positiveInt(process.env.WATCH_STABILITY_MS, 1500),
+  watchPolling: process.env.WATCH_BACKEND === 'polling',
+  watchPollingInterval: positiveInt(process.env.WATCH_POLLING_INTERVAL, 500),
+  corsOrigin: process.env.CORS_ORIGIN || '*'
+});
+
+export const directories = Object.freeze({
+  root: path.join(config.dataDir, 'images'),
+  images: path.join(config.dataDir, 'images'),
+  upload: path.join(config.dataDir, 'images', 'UP'),
+  pc: path.join(config.dataDir, 'images', 'PC'),
+  pe: path.join(config.dataDir, 'images', 'PE'),
+  index: path.join(config.dataDir, 'index.json')
+});

@@ -1,0 +1,92 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { config, directories } from './config.js';
+import { normalizeRequestedType } from './classifier.js';
+
+function noCacheHeaders(response) {
+  response.setHeader('Cache-Control', 'no-store, no-cache, max-age=0, must-revalidate');
+  response.setHeader('Pragma', 'no-cache');
+  response.setHeader('Expires', '0');
+  response.setHeader('Surrogate-Control', 'no-store');
+  response.setHeader('CDN-Cache-Control', 'no-store');
+}
+
+function sendJson(response, status, value) {
+  response.statusCode = status;
+  response.setHeader('Content-Type', 'application/json; charset=utf-8');
+  response.end(`${JSON.stringify(value)}\n`);
+}
+
+export function createHttpServer(library) {
+  return http.createServer(async (request, response) => {
+    response.setHeader('Access-Control-Allow-Origin', config.corsOrigin);
+    response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    if (request.method === 'OPTIONS') {
+      response.statusCode = 204;
+      response.end();
+      return;
+    }
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      sendJson(response, 405, { error: 'Method not allowed.' });
+      return;
+    }
+
+    const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
+    if (url.pathname === '/healthz') {
+      sendJson(response, library.initialized ? 200 : 503, {
+        status: library.initialized ? 'ok' : 'starting'
+      });
+      return;
+    }
+    if (url.pathname === '/api/stats') {
+      noCacheHeaders(response);
+      sendJson(response, 200, library.getStats());
+      return;
+    }
+    if (url.pathname !== '/api/random' && url.pathname !== '/random') {
+      sendJson(response, 404, { error: 'Not found.' });
+      return;
+    }
+
+    noCacheHeaders(response);
+    try {
+      const type = normalizeRequestedType(url.searchParams.get('type') || 'auto', request.headers['user-agent'] || '');
+      // `t` is deliberately not interpreted; callers can append Date.now() to make every URL unique.
+      let image = library.pickRandom(type);
+      for (let attempt = 0; image && attempt < 3; attempt += 1) {
+        const absolutePath = path.join(directories.root, image.file);
+        try {
+          await fs.promises.access(absolutePath);
+          response.statusCode = 200;
+          response.setHeader('Content-Type', 'image/webp');
+          response.setHeader('Content-Length', String(image.size));
+          response.setHeader('Content-Disposition', `inline; filename="${image.id}.webp"`);
+          response.setHeader('X-Image-ID', String(image.id));
+          response.setHeader('X-Image-Type', image.type);
+          response.setHeader('Vary', 'User-Agent');
+          if (request.method === 'HEAD') {
+            response.end();
+            return;
+          }
+          const stream = fs.createReadStream(absolutePath);
+          stream.on('error', async (error) => {
+            if (!response.headersSent) sendJson(response, 500, { error: 'Unable to read image.' });
+            else response.destroy(error);
+            await library.removeMissingImage(image.id).catch(() => {});
+          });
+          stream.pipe(response);
+          return;
+        } catch {
+          await library.removeMissingImage(image.id);
+          image = library.pickRandom(type);
+        }
+      }
+      sendJson(response, 404, { error: `No images available for ${type}.` });
+    } catch (error) {
+      sendJson(response, 400, { error: error.message });
+    }
+  });
+}
