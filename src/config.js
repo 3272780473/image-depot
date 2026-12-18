@@ -20,13 +20,21 @@ const boundedInt = (value, fallback, min, max) => {
   return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
 };
 
+export function parseMaxImagePixels(value, fallback = 60000000) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const normalized = String(value).trim().toLowerCase();
+  if (['0', 'false', 'unlimited'].includes(normalized)) return false;
+  const parsed = Number(normalized);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export const config = Object.freeze({
   host: process.env.HOST || '0.0.0.0',
   port: positiveInt(process.env.PORT, 3000),
   dataDir: path.resolve(process.env.DATA_DIR || './data'),
   firstImageId: positiveInt(process.env.FIRST_IMAGE_ID, 1001),
   webpQuality: Math.min(100, positiveInt(process.env.WEBP_QUALITY, 85)),
-  maxImagePixels: positiveInt(process.env.MAX_IMAGE_PIXELS, 60000000),
+  maxImagePixels: parseMaxImagePixels(process.env.MAX_IMAGE_PIXELS),
   maxInputBytes: positiveInt(process.env.MAX_INPUT_BYTES, 50 * 1024 * 1024),
   pcMinAspectRatio: positiveFloat(process.env.PC_MIN_ASPECT_RATIO, 1),
   duplicatePhashMaxDistance: boundedInt(process.env.DUPLICATE_PHASH_MAX_DISTANCE, 5, 0, 64),
