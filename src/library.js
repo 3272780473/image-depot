@@ -68,7 +68,7 @@ function resolveUploadRelativePath(uploadRoot, relativePath) {
   const root = path.resolve(uploadRoot);
   const resolved = path.resolve(root, ...segments);
   const relative = path.relative(root, resolved);
-  if (!relative || relative === '..' || relative.startsWith(\`..\${path.sep}\`) || path.isAbsolute(relative)) return null;
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
   return resolved;
 }
 
@@ -111,8 +111,8 @@ export class ImageLibrary {
     const uploadRoot = path.resolve(this.directories.upload);
     const source = path.resolve(sourcePath);
     const relative = path.relative(uploadRoot, source);
-    if (!relative || relative === '..' || relative.startsWith(\`..\${path.sep}\`) || path.isAbsolute(relative)) {
-      throw new Error(\`Upload path is outside UP: \${sourcePath}\`);
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error(`Upload path is outside UP: ${sourcePath}`);
     }
 
     const safeName = path.basename(preferredName || path.basename(source));
@@ -123,7 +123,7 @@ export class ImageLibrary {
     let destination = path.join(uploadRoot, safeName);
     let suffix = 2;
     while (await exists(destination)) {
-      destination = path.join(uploadRoot, \`\${stem}__\${suffix++}\${extension}\`);
+      destination = path.join(uploadRoot, `${stem}__${suffix++}${extension}`);
     }
     if (destination === source) return source;
     await fs.rename(source, destination);
@@ -177,7 +177,7 @@ export class ImageLibrary {
         entries = await fs.readdir(directory, { withFileTypes: true });
       } catch (error) {
         if (error.code === 'ENOENT') continue;
-        console.warn(\`Unable to inspect UP directory \${directory}: \${error.message}\`);
+        console.warn(`Unable to inspect UP directory ${directory}: ${error.message}`);
         continue;
       }
 
@@ -203,12 +203,12 @@ export class ImageLibrary {
       } catch (error) {
         // ENOTEMPTY is expected when a file arrives after the scan; never force-delete it.
         if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) {
-          console.warn(\`Unable to remove empty UP directory \${directory}: \${error.message}\`);
+          console.warn(`Unable to remove empty UP directory ${directory}: ${error.message}`);
         }
       }
     }
 
-    if (removed) console.log(\`UP directory cleanup completed: removed \${removed} empty directories after the final emptiness check.\`);
+    if (removed) console.log(`UP directory cleanup completed: removed ${removed} empty directories after the final emptiness check.`);
     return removed;
   }
 
@@ -222,7 +222,7 @@ export class ImageLibrary {
       this.uploadDirectoryCleanupTimer = null;
       const cleanup = this.queue
         .then(() => this.removeEmptyUploadDirectories())
-        .catch((error) => console.error(\`UP directory cleanup failed: \${error.message}\`));
+        .catch((error) => console.error(`UP directory cleanup failed: ${error.message}`));
       this.queue = cleanup;
     }, delay);
     this.uploadDirectoryCleanupTimer.unref?.();
@@ -240,9 +240,9 @@ export class ImageLibrary {
       .replace(/[^\p{L}\p{N}._-]+/gu, '_')
       .replace(/^\.+|\.+$/g, '')
       .slice(0, 100) || 'upload';
-    const base = \`\${originalStem}__REJECTED_\${reason}\`;
-    const destination = await this.moveUploadFileToRoot(sourcePath, \`\${base}\${extension}\`);
-    console.warn(\`Retained upload in UP root with status REJECTED_\${reason}: \${path.basename(destination)}\`);
+    const base = `${originalStem}__REJECTED_${reason}`;
+    const destination = await this.moveUploadFileToRoot(sourcePath, `${base}${extension}`);
+    console.warn(`Retained upload in UP root with status REJECTED_${reason}: ${path.basename(destination)}`);
     return destination;
   }
 
@@ -582,7 +582,7 @@ export class ImageLibrary {
       if (isMarkedUploadFile(sourcePath)) {
         if (this.isNestedUploadPath(sourcePath)) {
           await this.moveUploadFileToRoot(sourcePath, path.basename(sourcePath)).catch((error) => {
-            console.warn(\`Unable to move marked upload to UP root (\${sourcePath}): \${error.message}\`);
+            console.warn(`Unable to move marked upload to UP root (${sourcePath}): ${error.message}`);
           });
         }
         continue;
@@ -592,9 +592,9 @@ export class ImageLibrary {
       try {
         pending = await this.preparePending(sourcePath, reservedRecords, duplicateIndex);
       } catch (error) {
-        console.error(\`Unable to inspect upload \${sourcePath}; retaining it in UP: \${error.message}\`);
+        console.error(`Unable to inspect upload ${sourcePath}; retaining it in UP: ${error.message}`);
         await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
-          console.error(\`Unable to mark upload \${sourcePath}: \${markError.message}\`);
+          console.error(`Unable to mark upload ${sourcePath}: ${markError.message}`);
         });
         continue;
       }
@@ -617,7 +617,7 @@ export class ImageLibrary {
           successfulSources.push(sourcePath);
         } catch (error) {
           failed.push({ pending, sourcePath, error });
-          console.error(\`Unable to process \${sourcePath}; it will remain in UP with an error marker: \${error.message}\`);
+          console.error(`Unable to process ${sourcePath}; it will remain in UP with an error marker: ${error.message}`);
         }
       }
 
@@ -634,7 +634,7 @@ export class ImageLibrary {
       }
       for (const { sourcePath } of failed) {
         await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((error) => {
-          console.error(\`Unable to mark failed upload \${sourcePath}: \${error.message}\`);
+          console.error(`Unable to mark failed upload ${sourcePath}: ${error.message}`);
         });
       }
     }
@@ -649,13 +649,13 @@ export class ImageLibrary {
       .replace(/__(?:DUPLICATE_OF|SIMILAR_TO)_(?:PC|PE)_\d+(?:__\d+)?$/i, '')
       .slice(0, 100) || 'image';
     const marker = match.kind === 'DUPLICATE' ? 'DUPLICATE_OF' : 'SIMILAR_TO';
-    const base = \`\${originalStem}__\${marker}_\${match.image.type}_\${match.image.id}\`;
-    const destination = await this.moveUploadFileToRoot(sourcePath, \`\${base}\${extension}\`);
+    const base = `${originalStem}__${marker}_${match.image.type}_${match.image.id}`;
+    const destination = await this.moveUploadFileToRoot(sourcePath, `${base}${extension}`);
 
     if (match.kind === 'DUPLICATE') {
-      console.log(\`Marked exact duplicate in UP root: \${path.basename(destination)}; matches \${match.image.type}/\${match.image.id}.\`);
+      console.log(`Marked exact duplicate in UP root: ${path.basename(destination)}; matches ${match.image.type}/${match.image.id}.`);
     } else {
-      console.log(\`Marked similar image in UP root: \${path.basename(destination)}; matches \${match.image.type}/\${match.image.id}, pHash distance \${match.distance}.\`);
+      console.log(`Marked similar image in UP root: ${path.basename(destination)}; matches ${match.image.type}/${match.image.id}, pHash distance ${match.distance}.`);
     }
     return destination;
   }
@@ -761,7 +761,7 @@ export class ImageLibrary {
           await this.processUpload(filePath);
         }
       })
-      .catch((error) => console.error(\`UP processing queue error: \${error.message}\`))
+      .catch((error) => console.error(`UP processing queue error: ${error.message}`))
       .finally(() => {
         this.queued.delete(filePath);
         if (nested) this.scheduleUploadDirectoryCleanup();
