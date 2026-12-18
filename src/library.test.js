@@ -29,7 +29,7 @@ async function createFixture() {
     maxImagePixels: 60000000,
     maxInputBytes: 50 * 1024 * 1024,
     pcMinAspectRatio: 1,
-    duplicatePhashMaxDistance: 6,
+    duplicatePhashMaxDistance: 5,
     watchStabilityMs: 100,
     watchPolling: false,
     watchPollingInterval: 100
