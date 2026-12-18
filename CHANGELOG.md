@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1 - Configurable pixel-count guard
+
+- Allow `MAX_IMAGE_PIXELS=0` (or `false` / `unlimited`) to disable Sharp's pixel-count check for high-resolution images.
+- Pass `MAX_IMAGE_PIXELS` through both Docker Compose files; retain the 60-million-pixel default and the independent 50 MiB input-size limit.
+- Keep automatic PC/PE orientation classification unchanged when the pixel-count guard is disabled.
+- Document that actual image processing remains bounded by available memory and CPU; Sharp's separate memory-safety options remain enabled.
+
 ## 1.2.0 - Upload validation and periodic reconciliation
 
 - Detect image types from file content instead of trusting the extension; preserve unsupported, invalid, empty, oversized, and failed inputs in UP with explicit status markers.
