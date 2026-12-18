@@ -10,7 +10,7 @@ Every accepted image is checked in this order:
 
 1. SHA-256 exact matching compares the upload with every indexed image's `sourceSha256` and `outputSha256`. This is independent of filename.
 2. If no exact match exists, a 64-bit DCT pHash is computed from normalized grayscale pixels and compared with stored image hashes using Hamming distance.
-3. The default `DUPLICATE_PHASH_MAX_DISTANCE=6` marks matches at or below six differing bits as visually similar. Set it to `0` to disable pHash matching and keep exact SHA-256 detection.
+3. The default `DUPLICATE_PHASH_MAX_DISTANCE=5` marks matches at or below six differing bits as visually similar. Set it to `0` to disable pHash matching and keep exact SHA-256 detection.
 
 Exact duplicates are renamed to `original__DUPLICATE_OF_PC_1001.ext`. Visual matches are renamed to `original__SIMILAR_TO_PE_1001.ext`. If the destination already exists, a numeric suffix is added. The original extension and file bytes are preserved.
 
