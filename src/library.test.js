@@ -271,7 +271,7 @@ test('preserves valid WebP bytes without re-encoding', async () => {
     const output = path.join(fixture.directories.pc, '1001.webp');
     const outputHash = crypto.createHash('sha256').update(await fs.readFile(output)).digest('hex');
     assert.equal(outputHash, originalHash);
-    assert.equal(await fs.readdir(fixture.directories.upload).then((names) => names.length), 0);
+    await waitFor(async () => (await fs.readdir(fixture.directories.upload)).length === 0);
   } finally {
     await fixture.library.close();
     await fs.rm(fixture.dataDir, { recursive: true, force: true });
