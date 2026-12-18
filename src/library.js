@@ -64,7 +64,7 @@ export class ImageLibrary {
   constructor(options = {}) {
     this.config = options.config || config;
     this.directories = options.directories || directories;
-    this.manifest = createEmptyManifest(this.config.firstImageId);
+    this.manifest = createEmptyManifest(this.manifest.firstImageId);
     this.watcher = null;
     this.queue = Promise.resolve();
     this.queued = new Set();
@@ -76,8 +76,8 @@ export class ImageLibrary {
   async save() {
     const records = [...this.manifest.images, ...this.manifest.pending];
     this.manifest.nextIds = {
-      PC: findFirstMissingId(records, 'PC', this.config.firstImageId),
-      PE: findFirstMissingId(records, 'PE', this.config.firstImageId)
+      PC: findFirstMissingId(records, 'PC', this.manifest.firstImageId),
+      PE: findFirstMissingId(records, 'PE', this.manifest.firstImageId)
     };
     this.manifest.updatedAt = new Date().toISOString();
     await writeManifestAtomic(this.directories.index, this.manifest);
@@ -89,7 +89,7 @@ export class ImageLibrary {
       fs.mkdir(this.directories.pc, { recursive: true }),
       fs.mkdir(this.directories.pe, { recursive: true })
     ]);
-    this.manifest = await readManifest(this.directories.index, this.config.firstImageId);
+    this.manifest = await readManifest(this.directories.index, this.manifest.firstImageId);
 
     this.initializing = true;
     this.watcher = chokidar.watch(this.directories.upload, {
@@ -147,7 +147,7 @@ export class ImageLibrary {
         }
 
         const id = Number(match[1]);
-        if (!Number.isSafeInteger(id) || id < this.config.firstImageId) {
+        if (!Number.isSafeInteger(id) || id < this.manifest.firstImageId) {
           const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
           await fs.rename(filePath, destination).catch((error) => {
             console.warn(`Out-of-range image could not be moved to UP (${filePath}): ${error.message}`);
@@ -212,7 +212,7 @@ export class ImageLibrary {
     const sourceFilesToRemove = [];
 
     for (const pending of [...this.manifest.pending]) {
-      if (!Number.isSafeInteger(pending.id) || pending.id < this.config.firstImageId ||
+      if (!Number.isSafeInteger(pending.id) || pending.id < this.manifest.firstImageId ||
           !['PC', 'PE'].includes(pending.type) || typeof pending.sourceName !== 'string' ||
           path.basename(pending.sourceName) !== pending.sourceName) {
         console.error('Ignoring malformed pending index entry.');
@@ -379,7 +379,7 @@ export class ImageLibrary {
 
     const dimensions = orientedSize(metadata);
     const type = classifyImage(dimensions.width, dimensions.height, this.config.pcMinAspectRatio);
-    const id = findFirstMissingId(reservedRecords, type, this.config.firstImageId);
+    const id = findFirstMissingId(reservedRecords, type, this.manifest.firstImageId);
     return {
       id,
       type,
