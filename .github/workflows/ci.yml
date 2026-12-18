@@ -20,4 +20,4 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm test
       - run: npm run check
-      - run: docker build -t image-depot:test .
+      - run: docker build --build-arg NODE_IMAGE=node:24-bookworm-slim -t image-depot:test .
