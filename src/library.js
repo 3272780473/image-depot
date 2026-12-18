@@ -521,7 +521,7 @@ export class ImageLibrary {
     for (const pending of [...this.manifest.pending]) {
       if (!Number.isSafeInteger(pending.id) || pending.id < this.manifest.firstImageId ||
           !['PC', 'PE'].includes(pending.type) || typeof pending.sourceName !== 'string' ||
-          path.basename(pending.sourceName) !== pending.sourceName) {
+          !resolveUploadRelativePath(this.directories.upload, pending.sourceName)) {
         console.error('Ignoring malformed pending index entry.');
         malformedPending.add(pending);
         if (['PC', 'PE'].includes(pending.type) && Number.isSafeInteger(pending.id)) {
@@ -530,7 +530,7 @@ export class ImageLibrary {
         continue;
       }
       pending.file = imageRelativePath(pending.type, pending.id);
-      const sourcePath = path.join(this.directories.upload, pending.sourceName);
+      const sourcePath = resolveUploadRelativePath(this.directories.upload, pending.sourceName);
       const targetPath = path.join(this.directories.root, pending.file);
       try {
         if (await exists(targetPath) || await exists(sourcePath)) {
@@ -572,24 +572,29 @@ export class ImageLibrary {
   }
 
   async processExistingUploads() {
-    const entries = await fs.readdir(this.directories.upload, { withFileTypes: true });
-    const files = entries
-      .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && !isMarkedUploadFile(entry.name))
-      .map((entry) => path.join(this.directories.upload, entry.name))
-      .sort((a, b) => a.localeCompare(b));
+    const files = await this.collectUploadFiles();
 
     const prepared = [];
     const reservedRecords = [...this.manifest.images, ...this.manifest.pending];
     const duplicateIndex = this.createDuplicateIndex(reservedRecords);
 
     for (const sourcePath of files) {
+      if (isMarkedUploadFile(sourcePath)) {
+        if (this.isNestedUploadPath(sourcePath)) {
+          await this.moveUploadFileToRoot(sourcePath, path.basename(sourcePath)).catch((error) => {
+            console.warn(\`Unable to move marked upload to UP root (\${sourcePath}): \${error.message}\`);
+          });
+        }
+        continue;
+      }
+
       let pending;
       try {
         pending = await this.preparePending(sourcePath, reservedRecords, duplicateIndex);
       } catch (error) {
-        console.error(`Unable to inspect upload ${sourcePath}; retaining it in UP: ${error.message}`);
+        console.error(\`Unable to inspect upload \${sourcePath}; retaining it in UP: \${error.message}\`);
         await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
-          console.error(`Unable to mark upload ${sourcePath}: ${markError.message}`);
+          console.error(\`Unable to mark upload \${sourcePath}: \${markError.message}\`);
         });
         continue;
       }
@@ -599,40 +604,43 @@ export class ImageLibrary {
       prepared.push({ pending, sourcePath });
     }
 
-    if (!prepared.length) return;
+    if (prepared.length) {
+      this.manifest.pending.push(...prepared.map(({ pending }) => pending));
+      await this.save();
 
-    this.manifest.pending.push(...prepared.map(({ pending }) => pending));
-    await this.save();
+      const completed = [];
+      const successfulSources = [];
+      const failed = [];
+      for (const { pending, sourcePath } of prepared) {
+        try {
+          completed.push(await this.createPendingOutput(pending, sourcePath));
+          successfulSources.push(sourcePath);
+        } catch (error) {
+          failed.push({ pending, sourcePath, error });
+          console.error(\`Unable to process \${sourcePath}; it will remain in UP with an error marker: \${error.message}\`);
+        }
+      }
 
-    const completed = [];
-    const successfulSources = [];
-    const failed = [];
-    for (const { pending, sourcePath } of prepared) {
-      try {
-        completed.push(await this.createPendingOutput(pending, sourcePath));
-        successfulSources.push(sourcePath);
-      } catch (error) {
-        failed.push({ pending, sourcePath, error });
-        console.error(`Unable to process ${sourcePath}; it will remain in UP with an error marker: ${error.message}`);
+      const handledKeys = new Set([
+        ...completed.map(recordKey),
+        ...failed.map(({ pending }) => recordKey(pending))
+      ]);
+      if (completed.length) this.manifest.images.push(...completed);
+      this.manifest.pending = this.manifest.pending.filter((item) => !handledKeys.has(recordKey(item)));
+      await this.save();
+
+      for (const sourcePath of successfulSources) {
+        await fs.unlink(sourcePath).catch(() => {});
+      }
+      for (const { sourcePath } of failed) {
+        await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((error) => {
+          console.error(\`Unable to mark failed upload \${sourcePath}: \${error.message}\`);
+        });
       }
     }
 
-    const handledKeys = new Set([
-      ...completed.map(recordKey),
-      ...failed.map(({ pending }) => recordKey(pending))
-    ]);
-    if (completed.length) this.manifest.images.push(...completed);
-    this.manifest.pending = this.manifest.pending.filter((item) => !handledKeys.has(recordKey(item)));
-    await this.save();
-
-    for (const sourcePath of successfulSources) {
-      await fs.unlink(sourcePath).catch(() => {});
-    }
-    for (const { sourcePath } of failed) {
-      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((error) => {
-        console.error(`Unable to mark failed upload ${sourcePath}: ${error.message}`);
-      });
-    }
+    // One global, bottom-up emptiness pass after every file in this startup batch.
+    await this.removeEmptyUploadDirectories();
   }
 
   async markDuplicate(sourcePath, match) {
@@ -641,19 +649,13 @@ export class ImageLibrary {
       .replace(/__(?:DUPLICATE_OF|SIMILAR_TO)_(?:PC|PE)_\d+(?:__\d+)?$/i, '')
       .slice(0, 100) || 'image';
     const marker = match.kind === 'DUPLICATE' ? 'DUPLICATE_OF' : 'SIMILAR_TO';
-    const base = `${originalStem}__${marker}_${match.image.type}_${match.image.id}`;
-    let destination;
-    let suffix = 1;
-    do {
-      destination = path.join(this.directories.upload, `${base}${suffix === 1 ? '' : `__${suffix}`}${extension}`);
-      suffix += 1;
-    } while (await exists(destination));
+    const base = \`\${originalStem}__\${marker}_\${match.image.type}_\${match.image.id}\`;
+    const destination = await this.moveUploadFileToRoot(sourcePath, \`\${base}\${extension}\`);
 
-    await fs.rename(sourcePath, destination);
     if (match.kind === 'DUPLICATE') {
-      console.log(`Marked exact duplicate ${path.basename(destination)}; matches ${match.image.type}/${match.image.id}.`);
+      console.log(\`Marked exact duplicate in UP root: \${path.basename(destination)}; matches \${match.image.type}/\${match.image.id}.\`);
     } else {
-      console.log(`Marked similar image ${path.basename(destination)}; matches ${match.image.type}/${match.image.id}, pHash distance ${match.distance}.`);
+      console.log(\`Marked similar image in UP root: \${path.basename(destination)}; matches \${match.image.type}/\${match.image.id}, pHash distance \${match.distance}.\`);
     }
     return destination;
   }
@@ -737,7 +739,7 @@ export class ImageLibrary {
       id,
       type,
       file: imageRelativePath(type, id),
-      sourceName: path.basename(sourcePath),
+      sourceName: path.relative(this.directories.upload, sourcePath).split(path.sep).join('/'),
       sourceSha256,
       pHash,
       width: dimensions.width,
@@ -747,12 +749,23 @@ export class ImageLibrary {
   }
 
   enqueue(filePath) {
-    if (this.closed || isMarkedUploadFile(filePath) || this.queued.has(filePath)) return this.queue;
+    const marked = isMarkedUploadFile(filePath);
+    const nested = this.isNestedUploadPath(filePath);
+    if (this.closed || (marked && !nested) || this.queued.has(filePath)) return this.queue;
     this.queued.add(filePath);
     this.queue = this.queue
-      .then(() => this.processUpload(filePath))
-      .catch((error) => console.error(`UP processing queue error: ${error.message}`))
-      .finally(() => this.queued.delete(filePath));
+      .then(async () => {
+        if (marked) {
+          await this.moveUploadFileToRoot(filePath, path.basename(filePath));
+        } else {
+          await this.processUpload(filePath);
+        }
+      })
+      .catch((error) => console.error(\`UP processing queue error: \${error.message}\`))
+      .finally(() => {
+        this.queued.delete(filePath);
+        if (nested) this.scheduleUploadDirectoryCleanup();
+      });
     return this.queue;
   }
 
@@ -872,11 +885,18 @@ export class ImageLibrary {
       clearTimeout(this.reconciliationTimer);
       this.reconciliationTimer = null;
     }
+    if (this.uploadDirectoryCleanupTimer) {
+      clearTimeout(this.uploadDirectoryCleanupTimer);
+      this.uploadDirectoryCleanupTimer = null;
+    }
     if (this.watcher) {
       await this.watcher.close();
       this.watcher = null;
     }
     await this.queue.catch(() => {});
+    await this.removeEmptyUploadDirectories().catch((error) => {
+      console.warn(`Final UP directory cleanup failed: ${error.message}`);
+    });
     this.initialized = false;
   }
 }
