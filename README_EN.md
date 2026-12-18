@@ -36,6 +36,8 @@ Marked files are skipped by the startup importer and live watcher, so one bad fi
 
 The default maximum input size is 50 MiB. Configure it with `MAX_INPUT_BYTES` in the `.env` file.
 
+`UP_RECURSION_DEPTH` defaults to `30` and controls how many nested directory levels below `UP/` are scanned and watched (`0` means root files only). Valid images are imported normally. Invalid/rejected and duplicate files are moved to the `UP/` root with status markers while preserving their bytes. After a startup batch or a debounced live batch, ImageDepot performs one global bottom-up pass and removes only directories that are confirmed empty. Non-empty and over-depth folders are preserved.
+
 `MAX_IMAGE_PIXELS` defaults to `60000000`. Set it to `0` to disable Sharp's pixel-count guard for very high-resolution images. This does not remove the `MAX_INPUT_BYTES` limit or enable Sharp's separate `unlimited` memory-safety option; actual processing remains constrained by available RAM and CPU.
 
 ## Duplicate detection

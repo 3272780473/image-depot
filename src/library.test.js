@@ -34,7 +34,9 @@ async function createFixture(options = {}) {
     reconciliationIntervalMs: options.reconciliationIntervalMs ?? 0,
     watchStabilityMs: 100,
     watchPolling: false,
-    watchPollingInterval: 100
+    watchPollingInterval: 100,
+    upRecursionDepth: options.upRecursionDepth ?? 30,
+    upDirectoryCleanupDelayMs: options.upDirectoryCleanupDelayMs ?? 50
   };
   const library = new ImageLibrary({ config, directories });
   await library.init();
@@ -321,6 +323,125 @@ test('periodic reconciliation releases deleted IDs for the next upload', async (
     await sharp(svgImage('PC', 3)).png().toFile(path.join(fixture.directories.upload, 'replacement.png'));
     await waitFor(() => fixture.library.manifest.images.length === 1);
     assert.equal(fixture.library.manifest.images[0].file, 'PC/1001.webp');
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+
+test('imports a file at depth 30 and removes its emptied directory tree in one final pass', async () => {
+  const fixture = await createFixture({ upRecursionDepth: 30 });
+  let library = fixture.library;
+  try {
+    await library.close();
+    let directory = fixture.directories.upload;
+    for (let depth = 1; depth <= 30; depth += 1) {
+      directory = path.join(directory, `level-${depth}`);
+    }
+    await fs.mkdir(directory, { recursive: true });
+    await sharp(svgImage('PC', 7)).png().toFile(path.join(directory, 'depth-30.png'));
+
+    library = new ImageLibrary({ config: library.config, directories: fixture.directories });
+    await library.init();
+
+    assert.equal(library.manifest.images.length, 1);
+    assert.equal(library.manifest.images[0].type, 'PC');
+    assert.equal(library.manifest.images[0].file, 'PC/1001.webp');
+    assert.deepEqual(await fs.readdir(fixture.directories.upload), []);
+  } finally {
+    await library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('does not process files deeper than the configured UP recursion depth', async () => {
+  const fixture = await createFixture({ upRecursionDepth: 30 });
+  let library = fixture.library;
+  try {
+    await library.close();
+
+    let acceptedDirectory = fixture.directories.upload;
+    let ignoredDirectory = fixture.directories.upload;
+    for (let depth = 1; depth <= 30; depth += 1) {
+      acceptedDirectory = path.join(acceptedDirectory, `accepted-${depth}`);
+      await fs.mkdir(acceptedDirectory, { recursive: true });
+    }
+    for (let depth = 1; depth <= 31; depth += 1) {
+      ignoredDirectory = path.join(ignoredDirectory, `ignored-${depth}`);
+      await fs.mkdir(ignoredDirectory, { recursive: true });
+    }
+    await sharp(svgImage('PC', 9)).png().toFile(path.join(acceptedDirectory, 'accepted.png'));
+    await sharp(svgImage('PE', 11)).png().toFile(path.join(ignoredDirectory, 'too-deep.png'));
+
+    library = new ImageLibrary({ config: library.config, directories: fixture.directories });
+    await library.init();
+
+    assert.equal(library.manifest.images.length, 1);
+    assert.equal(library.manifest.images[0].file, 'PC/1001.webp');
+    assert.equal(await fs.stat(path.join(ignoredDirectory, 'too-deep.png')).then(() => true), true);
+    assert.equal(await fs.stat(acceptedDirectory).then(() => true).catch(() => false), false);
+    assert.equal(await fs.stat(ignoredDirectory).then(() => true), true);
+  } finally {
+    await library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('moves nested duplicate and invalid files to UP root, then removes only empty directories', async () => {
+  const fixture = await createFixture({ upRecursionDepth: 30 });
+  let library = fixture.library;
+  try {
+    await library.close();
+    const existing = path.join(fixture.directories.pc, '1001.webp');
+    await sharp(svgImage('PC')).webp({ quality: 85 }).toFile(existing);
+
+    const duplicateA = path.join(fixture.directories.upload, 'batch-a', 'inner', 'duplicate.webp');
+    const duplicateB = path.join(fixture.directories.upload, 'batch-b', 'inner', 'duplicate.webp');
+    const invalidA = path.join(fixture.directories.upload, 'batch-a', 'inner', 'bad.txt');
+    const invalidB = path.join(fixture.directories.upload, 'batch-b', 'inner', 'bad.txt');
+    await Promise.all([
+      fs.mkdir(path.dirname(duplicateA), { recursive: true }),
+      fs.mkdir(path.dirname(duplicateB), { recursive: true }),
+      fs.mkdir(path.join(fixture.directories.upload, 'keep-non-empty'), { recursive: true })
+    ]);
+    await fs.copyFile(existing, duplicateA);
+    await fs.copyFile(existing, duplicateB);
+    await fs.writeFile(invalidA, Buffer.from('invalid-a'));
+    await fs.writeFile(invalidB, Buffer.from('invalid-b'));
+    await fs.writeFile(path.join(fixture.directories.upload, 'keep-non-empty', '.keep'), 'keep');
+
+    library = new ImageLibrary({ config: library.config, directories: fixture.directories });
+    await library.init();
+
+    const rootEntries = await fs.readdir(fixture.directories.upload);
+    assert.equal(rootEntries.filter((name) => name.startsWith('duplicate__DUPLICATE_OF_PC_1001')).length, 2);
+    assert.equal(rootEntries.filter((name) => name.startsWith('bad__REJECTED_NOT_IMAGE')).length, 2);
+    assert.equal(rootEntries.includes('keep-non-empty'), true);
+    assert.equal(await fs.stat(path.join(fixture.directories.upload, 'keep-non-empty', '.keep')).then(() => true), true);
+    assert.equal(await fs.stat(path.join(fixture.directories.upload, 'batch-a')).then(() => true).catch(() => false), false);
+    assert.equal(await fs.stat(path.join(fixture.directories.upload, 'batch-b')).then(() => true).catch(() => false), false);
+
+    const movedInvalid = rootEntries.filter((name) => name.startsWith('bad__REJECTED_NOT_IMAGE'));
+    const contents = await Promise.all(movedInvalid.map((name) => fs.readFile(path.join(fixture.directories.upload, name), 'utf8')));
+    assert.deepEqual(contents.sort(), ['invalid-a', 'invalid-b']);
+    assert.equal(library.manifest.images.length, 1);
+  } finally {
+    await library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('live watcher imports nested files and debounces a final empty-directory cleanup pass', async () => {
+  const fixture = await createFixture({ upRecursionDepth: 30, upDirectoryCleanupDelayMs: 50 });
+  try {
+    const nested = path.join(fixture.directories.upload, 'live', 'nested');
+    await fs.mkdir(nested, { recursive: true });
+    await sharp(svgImage('PE', 13)).png().toFile(path.join(nested, 'live-portrait.png'));
+
+    await waitFor(() => fixture.library.manifest.images.length === 1, 8000);
+    assert.equal(fixture.library.manifest.images[0].type, 'PE');
+    await waitFor(async () => (await fs.readdir(fixture.directories.upload)).length === 0, 8000);
   } finally {
     await fixture.library.close();
     await fs.rm(fixture.dataDir, { recursive: true, force: true });

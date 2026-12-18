@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.0 - Recursive UP imports and safe directory cleanup
+
+- Recursively scan and watch `UP/` up to configurable `UP_RECURSION_DEPTH` (default 30 nested levels; 0 means root only).
+- Persist relative upload paths so interrupted nested imports can be recovered after a restart.
+- Move rejected and duplicate files to the UP root with collision-safe names while preserving their original bytes.
+- After each complete startup batch or debounced live batch, perform one global bottom-up directory scan and remove only directories confirmed empty.
+- Preserve over-depth folders, hidden files, symlinks, and any directories that are not empty.
+- Add `UP_DIRECTORY_CLEANUP_DELAY_MS` (default 10 seconds) to debounce live cleanup after nested file events.
+
 ## 1.2.1 - Configurable pixel-count guard
 
 - Allow `MAX_IMAGE_PIXELS=0` (or `false` / `unlimited`) to disable Sharp's pixel-count check for high-resolution images.

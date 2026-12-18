@@ -28,6 +28,12 @@ export function parseMaxImagePixels(value, fallback = 60000000) {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+export function parseUpRecursionDepth(value, fallback = 30) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const parsed = Number(String(value).trim());
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 export const config = Object.freeze({
   host: process.env.HOST || '0.0.0.0',
   port: positiveInt(process.env.PORT, 3000),
@@ -35,6 +41,8 @@ export const config = Object.freeze({
   firstImageId: positiveInt(process.env.FIRST_IMAGE_ID, 1001),
   webpQuality: Math.min(100, positiveInt(process.env.WEBP_QUALITY, 85)),
   maxImagePixels: parseMaxImagePixels(process.env.MAX_IMAGE_PIXELS),
+  upRecursionDepth: parseUpRecursionDepth(process.env.UP_RECURSION_DEPTH),
+  upDirectoryCleanupDelayMs: positiveInt(process.env.UP_DIRECTORY_CLEANUP_DELAY_MS, 10000),
   maxInputBytes: positiveInt(process.env.MAX_INPUT_BYTES, 50 * 1024 * 1024),
   pcMinAspectRatio: positiveFloat(process.env.PC_MIN_ASPECT_RATIO, 1),
   duplicatePhashMaxDistance: boundedInt(process.env.DUPLICATE_PHASH_MAX_DISTANCE, 5, 0, 64),

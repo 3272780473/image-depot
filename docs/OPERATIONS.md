@@ -2,7 +2,7 @@
 
 ## Add images
 
-Copy files into the host-mounted `data/images/UP/` directory. The service waits until the file size is stable, identifies the actual content, checks duplicates across PC and PE, classifies valid images, and processes them. No restart is required.
+Copy files into the host-mounted `data/images/UP/` directory or any subdirectory below it. The service recursively watches up to `UP_RECURSION_DEPTH` nested levels (default `30`), waits until each file is stable, identifies its actual content, checks duplicates across PC and PE, classifies valid images, and processes them. No restart is required.
 
 ## Upload validation and rejected files
 
@@ -18,11 +18,21 @@ Non-image, corrupt, unsupported, empty, oversized, or failed inputs remain in UP
 | `REJECTED_EMPTY` | Zero-byte file |
 | `REJECTED_PROCESSING_ERROR` | Output processing failed after validation |
 
-Marked files are ignored during startup processing and live watching. This prevents a single bad file from repeatedly failing the queue or reserving an ID. After correcting the file, remove the `__REJECTED_...` portion of its name and re-upload it to retry. Files are never automatically deleted by this workflow.
+Marked files are ignored during startup processing and live watching. This prevents a single bad file from repeatedly failing the queue or reserving an ID. After correcting the file, remove the `__REJECTED_...` portion of its name and re-upload it to retry. Rejected files found in nested folders are moved to the `UP/` root with their original bytes preserved; files are never automatically deleted.
 
 Default `MAX_INPUT_BYTES=52428800` (50 MiB). Change the variable in `.env`; the Compose files pass it into the container. Recreate the container for a changed environment value to take effect. This is an input file size limit, separate from `MAX_IMAGE_PIXELS`.
 
 `MAX_IMAGE_PIXELS` defaults to `60000000`. Set `MAX_IMAGE_PIXELS=0` in `.env` to disable Sharp's pixel-count check when importing very high-resolution images. The Compose files pass this variable through. This does not disable file-size validation, corrupt-image checks, or Sharp's separate memory-safety features. Disabling the pixel-count check does not create unlimited RAM: very large images can still fail or exhaust the container's available memory. Keep `MAX_INPUT_BYTES` as a separate upload-size guard.
+
+## Recursive UP folders and cleanup
+
+- `UP_RECURSION_DEPTH=30` scans and watches up to 30 nested directory levels below `UP/`; root-level files are always included. A value of `0` means root-level files only. Files deeper than the configured limit are left untouched.
+- Valid images are imported and their source files are removed only after the output and index record have been committed.
+- Invalid/rejected files and exact or visually similar duplicates are moved to the `UP/` root and receive status markers. Their original bytes are preserved. Name collisions receive a `__2`, `__3`, ... suffix.
+- After the complete startup import batch, ImageDepot collects the UP directory tree and then performs one bottom-up emptiness check. During live operation, it waits `UP_DIRECTORY_CLEANUP_DELAY_MS` (default `10000` ms) after the last nested-file event before running the same global cleanup pass.
+- Only directories that are still empty at the time of `rmdir` are removed. Directories containing any file (including hidden files), symlinks, or uploads that arrive during cleanup are retained. No recursive force-delete operation is used.
+
+`UP_RECURSION_DEPTH` and `UP_DIRECTORY_CLEANUP_DELAY_MS` are passed through both Compose files. Recreate the container after changing either value.
 
 ## Duplicate detection and handling
 
