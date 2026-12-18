@@ -452,7 +452,16 @@ export class ImageLibrary {
     const duplicateIndex = this.createDuplicateIndex(reservedRecords);
 
     for (const sourcePath of files) {
-      const pending = await this.preparePending(sourcePath, reservedRecords, duplicateIndex);
+      let pending;
+      try {
+        pending = await this.preparePending(sourcePath, reservedRecords, duplicateIndex);
+      } catch (error) {
+        console.error(`Unable to inspect upload ${sourcePath}; retaining it in UP: ${error.message}`);
+        await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
+          console.error(`Unable to mark upload ${sourcePath}: ${markError.message}`);
+        });
+        continue;
+      }
       if (!pending) continue;
       reservedRecords.push(pending);
       this.addToDuplicateIndex(duplicateIndex, pending);
@@ -619,7 +628,16 @@ export class ImageLibrary {
   async processUpload(sourcePath) {
     const records = [...this.manifest.images, ...this.manifest.pending];
     const duplicateIndex = this.createDuplicateIndex(records);
-    const pending = await this.preparePending(sourcePath, records, duplicateIndex);
+    let pending;
+    try {
+      pending = await this.preparePending(sourcePath, records, duplicateIndex);
+    } catch (error) {
+      console.error(`Unable to inspect upload ${sourcePath}; retaining it in UP: ${error.message}`);
+      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
+        console.error(`Unable to mark upload ${sourcePath}: ${markError.message}`);
+      });
+      return;
+    }
     if (!pending) return;
     this.manifest.pending.push(pending);
     await this.save();
