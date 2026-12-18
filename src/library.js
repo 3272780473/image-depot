@@ -61,6 +61,17 @@ function recordKey(record) {
   return imageKey(record.type, record.id);
 }
 
+function resolveUploadRelativePath(uploadRoot, relativePath) {
+  if (typeof relativePath !== 'string' || !relativePath.trim() || path.isAbsolute(relativePath)) return null;
+  const segments = relativePath.split(/[\\/]+/);
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) return null;
+  const root = path.resolve(uploadRoot);
+  const resolved = path.resolve(root, ...segments);
+  const relative = path.relative(root, resolved);
+  if (!relative || relative === '..' || relative.startsWith(\`..\${path.sep}\`) || path.isAbsolute(relative)) return null;
+  return resolved;
+}
+
 export class ImageLibrary {
   constructor(options = {}) {
     this.config = options.config || config;
@@ -78,6 +89,7 @@ export class ImageLibrary {
     this.lastReconciliationAt = null;
     this.lastReconciliationDurationMs = null;
     this.reconciliationCount = 0;
+    this.uploadDirectoryCleanupTimer = null;
   }
 
   async save() {
@@ -90,9 +102,137 @@ export class ImageLibrary {
     await writeManifestAtomic(this.directories.index, this.manifest);
   }
 
+  isNestedUploadPath(filePath) {
+    return path.dirname(path.resolve(filePath)) !== path.resolve(this.directories.upload);
+  }
+
+  async moveUploadFileToRoot(sourcePath, preferredName = path.basename(sourcePath)) {
+    if (!(await exists(sourcePath))) return null;
+    const uploadRoot = path.resolve(this.directories.upload);
+    const source = path.resolve(sourcePath);
+    const relative = path.relative(uploadRoot, source);
+    if (!relative || relative === '..' || relative.startsWith(\`..\${path.sep}\`) || path.isAbsolute(relative)) {
+      throw new Error(\`Upload path is outside UP: \${sourcePath}\`);
+    }
+
+    const safeName = path.basename(preferredName || path.basename(source));
+    if (path.dirname(source) === uploadRoot && path.basename(source) === safeName) return source;
+
+    const extension = path.extname(safeName);
+    const stem = path.basename(safeName, extension);
+    let destination = path.join(uploadRoot, safeName);
+    let suffix = 2;
+    while (await exists(destination)) {
+      destination = path.join(uploadRoot, \`\${stem}__\${suffix++}\${extension}\`);
+    }
+    if (destination === source) return source;
+    await fs.rename(source, destination);
+    return destination;
+  }
+
+  async collectUploadFiles() {
+    const files = [];
+    const maximumDepth = Number.isSafeInteger(this.config.upRecursionDepth) && this.config.upRecursionDepth >= 0
+      ? this.config.upRecursionDepth
+      : 30;
+    const pendingDirectories = [{ directory: this.directories.upload, depth: 0 }];
+
+    while (pendingDirectories.length) {
+      const current = pendingDirectories.pop();
+      let entries;
+      try {
+        entries = await fs.readdir(current.directory, { withFileTypes: true });
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const entryPath = path.join(current.directory, entry.name);
+        if (entry.isDirectory()) {
+          if (current.depth < maximumDepth) {
+            pendingDirectories.push({ directory: entryPath, depth: current.depth + 1 });
+          }
+        } else if (entry.isFile()) {
+          files.push(entryPath);
+        }
+      }
+    }
+
+    return files.sort((left, right) => left.localeCompare(right));
+  }
+
+  async removeEmptyUploadDirectories() {
+    const uploadRoot = path.resolve(this.directories.upload);
+    const directories = [];
+    const pendingDirectories = [uploadRoot];
+
+    // Collect the whole directory tree first. Deletion happens only in the
+    // final bottom-up pass, after all files in the current batch were handled.
+    while (pendingDirectories.length) {
+      const directory = pendingDirectories.pop();
+      let entries;
+      try {
+        entries = await fs.readdir(directory, { withFileTypes: true });
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        console.warn(\`Unable to inspect UP directory \${directory}: \${error.message}\`);
+        continue;
+      }
+
+      if (directory !== uploadRoot) directories.push(directory);
+      for (const entry of entries) {
+        if (entry.isDirectory()) pendingDirectories.push(path.join(directory, entry.name));
+      }
+    }
+
+    directories.sort((left, right) => {
+      const leftDepth = path.relative(uploadRoot, left).split(path.sep).length;
+      const rightDepth = path.relative(uploadRoot, right).split(path.sep).length;
+      return rightDepth - leftDepth;
+    });
+
+    let removed = 0;
+    for (const directory of directories) {
+      try {
+        const entries = await fs.readdir(directory);
+        if (entries.length !== 0) continue;
+        await fs.rmdir(directory);
+        removed += 1;
+      } catch (error) {
+        // ENOTEMPTY is expected when a file arrives after the scan; never force-delete it.
+        if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) {
+          console.warn(\`Unable to remove empty UP directory \${directory}: \${error.message}\`);
+        }
+      }
+    }
+
+    if (removed) console.log(\`UP directory cleanup completed: removed \${removed} empty directories after the final emptiness check.\`);
+    return removed;
+  }
+
+  scheduleUploadDirectoryCleanup() {
+    if (this.closed) return;
+    if (this.uploadDirectoryCleanupTimer) clearTimeout(this.uploadDirectoryCleanupTimer);
+    const delay = Number.isSafeInteger(this.config.upDirectoryCleanupDelayMs) && this.config.upDirectoryCleanupDelayMs > 0
+      ? this.config.upDirectoryCleanupDelayMs
+      : 10000;
+    this.uploadDirectoryCleanupTimer = setTimeout(() => {
+      this.uploadDirectoryCleanupTimer = null;
+      const cleanup = this.queue
+        .then(() => this.removeEmptyUploadDirectories())
+        .catch((error) => console.error(\`UP directory cleanup failed: \${error.message}\`));
+      this.queue = cleanup;
+    }, delay);
+    this.uploadDirectoryCleanupTimer.unref?.();
+  }
+
   async markUploadFile(sourcePath, reason) {
     if (!(await exists(sourcePath))) return null;
-    if (isMarkedUploadFile(sourcePath)) return sourcePath;
+    if (isMarkedUploadFile(sourcePath)) {
+      return this.moveUploadFileToRoot(sourcePath, path.basename(sourcePath));
+    }
 
     const extension = path.extname(sourcePath);
     const originalStem = path.basename(sourcePath, extension)
@@ -100,19 +240,9 @@ export class ImageLibrary {
       .replace(/[^\p{L}\p{N}._-]+/gu, '_')
       .replace(/^\.+|\.+$/g, '')
       .slice(0, 100) || 'upload';
-    const base = `${originalStem}__REJECTED_${reason}`;
-    let destination;
-    let suffix = 1;
-    do {
-      destination = path.join(
-        this.directories.upload,
-        `${base}${suffix === 1 ? '' : `__${suffix}`}${extension}`
-      );
-      suffix += 1;
-    } while (await exists(destination));
-
-    await fs.rename(sourcePath, destination);
-    console.warn(`Retained upload in UP with status REJECTED_${reason}: ${path.basename(destination)}`);
+    const base = \`\${originalStem}__REJECTED_\${reason}\`;
+    const destination = await this.moveUploadFileToRoot(sourcePath, \`\${base}\${extension}\`);
+    console.warn(\`Retained upload in UP root with status REJECTED_\${reason}: \${path.basename(destination)}\`);
     return destination;
   }
 
@@ -133,10 +263,11 @@ export class ImageLibrary {
       },
       backend: this.config.watchPolling ? 'polling' : 'auto',
       pollingInterval: this.config.watchPollingInterval,
+      depth: this.config.upRecursionDepth,
+      followSymlinks: false,
       ignored: (candidate) => path.basename(candidate).startsWith('.')
     });
     this.watcher.on('add', (filePath) => {
-      if (isMarkedUploadFile(filePath)) return;
       if (this.initializing) this.startupAdded.add(filePath);
       else void this.enqueue(filePath);
     });
