@@ -1,6 +1,6 @@
 {
   "name": "image-depot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": false,
   "description": "A lightweight filesystem-backed image resource management and delivery service.",
   "type": "module",
