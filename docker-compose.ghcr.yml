@@ -13,6 +13,7 @@ services:
       FIRST_IMAGE_ID: 1001
       WEBP_QUALITY: 85
       PC_MIN_ASPECT_RATIO: 1
+      DUPLICATE_PHASH_MAX_DISTANCE: 6
       WATCH_BACKEND: auto
       WATCH_STABILITY_MS: 1500
     volumes:
