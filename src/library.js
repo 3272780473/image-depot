@@ -95,7 +95,7 @@ export class ImageLibrary {
     if (isMarkedUploadFile(sourcePath)) return sourcePath;
 
     const extension = path.extname(sourcePath);
-    const originalStem = path.basename(sourcePath, extension);
+    const originalStem = path.basename(sourcePath, extension)
       .normalize('NFKC')
       .replace(/[^\p{L}\p{N}._-]+/gu, '_')
       .replace(/^\.+|\.+$/g, '')
@@ -464,10 +464,12 @@ export class ImageLibrary {
     await this.save();
 
     const completed = [];
+    const successfulSources = [];
     const failed = [];
     for (const { pending, sourcePath } of prepared) {
       try {
         completed.push(await this.createPendingOutput(pending, sourcePath));
+        successfulSources.push(sourcePath);
       } catch (error) {
         failed.push({ pending, sourcePath, error });
         console.error(`Unable to process ${sourcePath}; it will remain in UP with an error marker: ${error.message}`);
@@ -482,10 +484,8 @@ export class ImageLibrary {
     this.manifest.pending = this.manifest.pending.filter((item) => !handledKeys.has(recordKey(item)));
     await this.save();
 
-    for (const { sourcePath } of prepared) {
-      if (completed.some((record) => record.sourceName === path.basename(sourcePath))) {
-        await fs.unlink(sourcePath).catch(() => {});
-      }
+    for (const sourcePath of successfulSources) {
+      await fs.unlink(sourcePath).catch(() => {});
     }
     for (const { sourcePath } of failed) {
       await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((error) => {
