@@ -305,7 +305,7 @@ export class ImageLibrary {
     );
     if (exact) return { kind: 'DUPLICATE', image: exact, distance: 0 };
 
-    const threshold = this.config.duplicatePhashMaxDistance ?? 6;
+    const threshold = this.config.duplicatePhashMaxDistance ?? 5;
     if (threshold <= 0) return null;
     let best = null;
     for (const record of candidates) {
