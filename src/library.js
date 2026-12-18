@@ -239,7 +239,7 @@ export class ImageLibrary {
       }
     }
 
-    if (completed.length || staleKeys.size) {
+    if (completed.length || staleKeys.size || malformedPending.size) {
       const completedKeys = new Set(completed.map(recordKey));
       for (const record of completed) {
         const index = this.manifest.images.findIndex((image) => recordKey(image) === recordKey(record));
