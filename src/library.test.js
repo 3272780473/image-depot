@@ -27,7 +27,7 @@ async function createFixture(options = {}) {
   const config = {
     firstImageId: 1001,
     webpQuality: 85,
-    maxImagePixels: 60000000,
+    maxImagePixels: options.maxImagePixels ?? 60000000,
     maxInputBytes: options.maxInputBytes ?? 50 * 1024 * 1024,
     pcMinAspectRatio: 1,
     duplicatePhashMaxDistance: 5,
@@ -56,6 +56,23 @@ function svgImage(type, variant = 0) {
   }
   return Buffer.from(`<svg width="60" height="120" xmlns="http://www.w3.org/2000/svg"><rect width="60" height="120" fill="#fff"/><rect x="0" y="${variant}" width="28" height="120" fill="#000"/><circle cx="44" cy="88" r="9" fill="#777"/></svg>`);
 }
+
+test('supports a disabled pixel-count limit while preserving landscape and portrait classification', async () => {
+  const fixture = await createFixture({ maxImagePixels: false });
+  try {
+    assert.equal(fixture.library.config.maxImagePixels, false);
+    await sharp(svgImage('PC')).png().toFile(path.join(fixture.directories.upload, 'landscape.png'));
+    await sharp(svgImage('PE')).png().toFile(path.join(fixture.directories.upload, 'portrait.png'));
+    await waitFor(() => fixture.library.manifest.images.length === 2);
+    assert.deepEqual(
+      fixture.library.manifest.images.map((image) => image.type).sort(),
+      ['PC', 'PE']
+    );
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
 
 test('allocates PC and PE image IDs independently', async () => {
   const fixture = await createFixture();
