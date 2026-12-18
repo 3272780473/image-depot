@@ -1,9 +1,20 @@
 # Changelog
 
+## 1.2.0 - Upload validation and periodic reconciliation
+
+- Detect image types from file content instead of trusting the extension; preserve unsupported, invalid, empty, oversized, and failed inputs in UP with explicit status markers.
+- Make `MAX_INPUT_BYTES` configurable in the Compose `.env` file; default to 50 MiB.
+- Add periodic PC/PE reconciliation every 30 minutes by default, configurable with `RECONCILIATION_INTERVAL_MS`.
+- Serialize reconciliation with uploads and schedule the next pass only after the previous pass completes, preventing overlapping scans.
+- Optimize large-library scans by reusing indexed metadata and hashes for files whose size, modification time, and change time are unchanged.
+- Add an eight-band pHash candidate index to reduce duplicate-comparison work for large libraries.
+- Keep valid WebP inputs byte-for-byte; convert all other supported input formats to WebP.
+- Add tests for content validation, size limits, error retention, WebP preservation, periodic reconciliation, non-overlap, and missing-ID reuse.
+
 ## 1.1.0 - Duplicate detection and category-specific IDs
 
 - Added independent PC and PE image ID sequences; the same numeric ID may exist in both folders.
-- Added automatic v1-to-v2 index migration without renaming existing image files or IDs.
+- Added automatic v1-to-v2 index migration without renaming existing image files or changing current IDs.
 - Added SHA-256 matching against original and processed image hashes.
 - Added local 64-bit DCT perceptual hashing for visually similar upload detection.
 - Kept duplicate and similar uploads in UP with `DUPLICATE_OF` or `SIMILAR_TO` category-qualified filename markers.
