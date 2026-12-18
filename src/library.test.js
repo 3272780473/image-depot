@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import sharp from 'sharp';
 import { ImageLibrary } from './library.js';
 import { readManifest } from './manifest.js';
 
-async function createFixture() {
+async function createFixture(options = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'image-depot-library-'));
   const root = path.join(dataDir, 'images');
   const directories = {
@@ -27,9 +28,10 @@ async function createFixture() {
     firstImageId: 1001,
     webpQuality: 85,
     maxImagePixels: 60000000,
-    maxInputBytes: 50 * 1024 * 1024,
+    maxInputBytes: options.maxInputBytes ?? 50 * 1024 * 1024,
     pcMinAspectRatio: 1,
     duplicatePhashMaxDistance: 5,
+    reconciliationIntervalMs: options.reconciliationIntervalMs ?? 0,
     watchStabilityMs: 100,
     watchPolling: false,
     watchPollingInterval: 100
@@ -43,16 +45,16 @@ async function waitFor(predicate, timeoutMs = 5000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error('Timed out waiting for ImageDepot upload processing.');
+  throw new Error('Timed out waiting for ImageDepot operation.');
 }
 
-function svgImage(type) {
+function svgImage(type, variant = 0) {
   if (type === 'PC') {
-    return Buffer.from('<svg width="120" height="60" xmlns="http://www.w3.org/2000/svg"><rect width="120" height="60" fill="#fff"/><rect x="0" y="0" width="120" height="28" fill="#000"/><circle cx="88" cy="44" r="9" fill="#777"/></svg>');
+    return Buffer.from(`<svg width="120" height="60" xmlns="http://www.w3.org/2000/svg"><rect width="120" height="60" fill="#fff"/><rect x="${variant}" y="0" width="120" height="28" fill="#000"/><circle cx="88" cy="44" r="9" fill="#777"/></svg>`);
   }
-  return Buffer.from('<svg width="60" height="120" xmlns="http://www.w3.org/2000/svg"><rect width="60" height="120" fill="#fff"/><rect x="0" y="0" width="28" height="120" fill="#000"/><circle cx="44" cy="88" r="9" fill="#777"/></svg>');
+  return Buffer.from(`<svg width="60" height="120" xmlns="http://www.w3.org/2000/svg"><rect width="60" height="120" fill="#fff"/><rect x="0" y="${variant}" width="28" height="120" fill="#000"/><circle cx="44" cy="88" r="9" fill="#777"/></svg>`);
 }
 
 test('allocates PC and PE image IDs independently', async () => {
@@ -68,6 +70,8 @@ test('allocates PC and PE image IDs independently', async () => {
     assert.equal(pc.file, 'PC/1001.webp');
     assert.equal(pe.file, 'PE/1001.webp');
     assert.deepEqual(fixture.library.getStats().nextIds, { PC: 1002, PE: 1002 });
+    assert.equal((await sharp(path.join(fixture.directories.root, pc.file)).metadata()).format, 'webp');
+    assert.equal((await sharp(path.join(fixture.directories.root, pe.file)).metadata()).format, 'webp');
     const stored = await readManifest(fixture.directories.index);
     assert.equal(stored.version, 2);
   } finally {
@@ -138,6 +142,170 @@ test('does not reprocess marked duplicate files after restart', async () => {
     assert.deepEqual(await fs.readdir(fixture.directories.upload), ['kept__DUPLICATE_OF_PC_1001.webp']);
     await library.close();
   } finally {
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('keeps non-image content in UP and marks it without leaving a pending import', async () => {
+  const fixture = await createFixture();
+  try {
+    const content = Buffer.from('this is not an image, despite the jpg extension');
+    await fs.writeFile(path.join(fixture.directories.upload, 'misleading-photo.jpg'), content);
+    await waitFor(async () => {
+      const names = await fs.readdir(fixture.directories.upload);
+      return names.some((name) => name.startsWith('misleading-photo__REJECTED_NOT_IMAGE'));
+    });
+    const name = (await fs.readdir(fixture.directories.upload))[0];
+    assert.match(name, /^misleading-photo__REJECTED_NOT_IMAGE\.jpg$/);
+    assert.deepEqual(await fs.readFile(path.join(fixture.directories.upload, name)), content);
+    assert.equal(fixture.library.manifest.pending.length, 0);
+    assert.equal(fixture.library.manifest.images.length, 0);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('marks arbitrary non-image files in UP instead of silently ignoring them', async () => {
+  const fixture = await createFixture();
+  try {
+    await fs.writeFile(path.join(fixture.directories.upload, 'notes.txt'), 'not an image');
+    await waitFor(async () => (await fs.readdir(fixture.directories.upload))
+      .some((name) => name.startsWith('notes__REJECTED_NOT_IMAGE')));
+    assert.equal(fixture.library.manifest.pending.length, 0);
+    assert.equal(fixture.library.manifest.images.length, 0);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('detects actual image content regardless of the uploaded filename extension', async () => {
+  const fixture = await createFixture();
+  try {
+    const wrongExtension = path.join(fixture.directories.upload, 'real-photo.data');
+    await sharp(svgImage('PC')).png().toFile(wrongExtension);
+    await waitFor(() => fixture.library.manifest.images.length === 1);
+    const image = fixture.library.manifest.images[0];
+    assert.equal(image.file, 'PC/1001.webp');
+    assert.equal((await sharp(path.join(fixture.directories.root, image.file)).metadata()).format, 'webp');
+    assert.equal(await fs.readdir(fixture.directories.upload).then((names) => names.length), 0);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('retains uploads larger than the configured MAX_INPUT_BYTES threshold', async () => {
+  const fixture = await createFixture({ maxInputBytes: 32 });
+  try {
+    const content = Buffer.alloc(128, 0x41);
+    await fs.writeFile(path.join(fixture.directories.upload, 'large-upload.png'), content);
+    await waitFor(async () => (await fs.readdir(fixture.directories.upload))
+      .some((name) => name.startsWith('large-upload__REJECTED_TOO_LARGE')));
+    const name = (await fs.readdir(fixture.directories.upload))[0];
+    assert.deepEqual(await fs.readFile(path.join(fixture.directories.upload, name)), content);
+    assert.match(name, /^large-upload__REJECTED_TOO_LARGE\.png$/);
+    assert.equal(fixture.library.manifest.pending.length, 0);
+    assert.equal(fixture.library.manifest.images.length, 0);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('keeps empty uploads in UP with an explicit marker', async () => {
+  const fixture = await createFixture();
+  try {
+    await fs.writeFile(path.join(fixture.directories.upload, 'empty.png'), Buffer.alloc(0));
+    await waitFor(async () => (await fs.readdir(fixture.directories.upload))
+      .some((name) => name.startsWith('empty__REJECTED_EMPTY')));
+    assert.equal(fixture.library.manifest.pending.length, 0);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('leaves a failed image processing attempt in UP with no stale pending reservation', async () => {
+  const fixture = await createFixture();
+  try {
+    fixture.library.createPendingOutput = async () => {
+      throw new Error('simulated processing failure');
+    };
+    await sharp(svgImage('PC')).png().toFile(path.join(fixture.directories.upload, 'processing-error.png'));
+    await waitFor(async () => (await fs.readdir(fixture.directories.upload))
+      .some((name) => name.startsWith('processing-error__REJECTED_PROCESSING_ERROR')));
+    assert.equal(fixture.library.manifest.pending.length, 0);
+    assert.equal(fixture.library.manifest.images.length, 0);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('preserves valid WebP bytes without re-encoding', async () => {
+  const fixture = await createFixture();
+  try {
+    const input = path.join(fixture.directories.upload, 'already-webp.webp');
+    await sharp(svgImage('PC')).webp({ lossless: true }).toFile(input);
+    const originalHash = crypto.createHash('sha256').update(await fs.readFile(input)).digest('hex');
+    await waitFor(() => fixture.library.manifest.images.length === 1);
+    const output = path.join(fixture.directories.pc, '1001.webp');
+    const outputHash = crypto.createHash('sha256').update(await fs.readFile(output)).digest('hex');
+    assert.equal(outputHash, originalHash);
+    assert.equal(await fs.readdir(fixture.directories.upload).then((names) => names.length), 0);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('periodically adopts external files and never overlaps reconciliation runs', async () => {
+  const fixture = await createFixture({ reconciliationIntervalMs: 40 });
+  try {
+    let activeRuns = 0;
+    let maximumActiveRuns = 0;
+    let calls = 0;
+    const original = fixture.library.reconcileOutputFolders.bind(fixture.library);
+    fixture.library.reconcileOutputFolders = async (options) => {
+      activeRuns += 1;
+      calls += 1;
+      maximumActiveRuns = Math.max(maximumActiveRuns, activeRuns);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return await original(options);
+      } finally {
+        activeRuns -= 1;
+      }
+    };
+
+    await sharp(svgImage('PC')).webp().toFile(path.join(fixture.directories.pc, '1001.webp'));
+    await sharp(svgImage('PE')).webp().toFile(path.join(fixture.directories.pe, '1001.webp'));
+    await waitFor(() => fixture.library.manifest.images.length === 2);
+    await waitFor(() => calls >= 2);
+    await waitFor(() => fixture.library.getStats().reconciliation.completedRuns >= 3);
+    assert.equal(maximumActiveRuns, 1);
+    assert.deepEqual(fixture.library.getStats().nextIds, { PC: 1002, PE: 1002 });
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('periodic reconciliation releases deleted IDs for the next upload', async () => {
+  const fixture = await createFixture({ reconciliationIntervalMs: 40 });
+  try {
+    const first = path.join(fixture.directories.pc, '1001.webp');
+    await sharp(svgImage('PC')).webp().toFile(first);
+    await waitFor(() => fixture.library.manifest.images.some((image) => image.file === 'PC/1001.webp'));
+    await fs.unlink(first);
+    await waitFor(() => fixture.library.manifest.images.length === 0 && fixture.library.manifest.nextIds.PC === 1001);
+    await sharp(svgImage('PC', 3)).png().toFile(path.join(fixture.directories.upload, 'replacement.png'));
+    await waitFor(() => fixture.library.manifest.images.length === 1);
+    assert.equal(fixture.library.manifest.images[0].file, 'PC/1001.webp');
+  } finally {
+    await fixture.library.close();
     await fs.rm(fixture.dataDir, { recursive: true, force: true });
   }
 });

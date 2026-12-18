@@ -10,9 +10,10 @@ import { findFirstMissingId, imageKey } from './id.js';
 import { computePerceptualHash, perceptualHashDistance } from './phash.js';
 import { createEmptyManifest, readManifest, writeManifestAtomic } from './manifest.js';
 
-const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.tif', '.tiff']);
+const SUPPORTED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp', 'gif', 'avif', 'tiff']);
 const ID_WEBP_PATTERN = /^(\d+)\.webp$/i;
-const DUPLICATE_MARKER_PATTERN = /__(?:DUPLICATE_OF|SIMILAR_TO)_(?:PC|PE)_\d+(?:__\d+)?$/i;
+const UPLOAD_STATUS_MARKER_PATTERN = /__(?:(?:DUPLICATE_OF|SIMILAR_TO)_(?:PC|PE)_\d+(?:__\d+)?|REJECTED_(?:NOT_IMAGE|UNSUPPORTED_FORMAT|TOO_LARGE|EMPTY|PROCESSING_ERROR)(?:__\d+)?)$/i;
+const PHASH_BANDS = 8;
 
 async function fileHash(filePath) {
   const hash = crypto.createHash('sha256');
@@ -30,8 +31,8 @@ async function exists(filePath) {
   }
 }
 
-function isMarkedDuplicate(filePath) {
-  return DUPLICATE_MARKER_PATTERN.test(path.basename(filePath, path.extname(filePath)));
+function isMarkedUploadFile(filePath) {
+  return UPLOAD_STATUS_MARKER_PATTERN.test(path.basename(filePath, path.extname(filePath)));
 }
 
 function orientedSize(metadata) {
@@ -71,6 +72,12 @@ export class ImageLibrary {
     this.startupAdded = new Set();
     this.initializing = false;
     this.initialized = false;
+    this.closed = false;
+    this.reconciliationTimer = null;
+    this.reconciliationPromise = null;
+    this.lastReconciliationAt = null;
+    this.lastReconciliationDurationMs = null;
+    this.reconciliationCount = 0;
   }
 
   async save() {
@@ -81,6 +88,32 @@ export class ImageLibrary {
     };
     this.manifest.updatedAt = new Date().toISOString();
     await writeManifestAtomic(this.directories.index, this.manifest);
+  }
+
+  async markUploadFile(sourcePath, reason) {
+    if (!(await exists(sourcePath))) return null;
+    if (isMarkedUploadFile(sourcePath)) return sourcePath;
+
+    const extension = path.extname(sourcePath);
+    const originalStem = path.basename(sourcePath, extension)
+      .normalize('NFKC')
+      .replace(/[^\p{L}\p{N}._-]+/gu, '_')
+      .replace(/^\.+|\.+$/g, '')
+      .slice(0, 100) || 'upload';
+    const base = `${originalStem}__REJECTED_${reason}`;
+    let destination;
+    let suffix = 1;
+    do {
+      destination = path.join(
+        this.directories.upload,
+        `${base}${suffix === 1 ? '' : `__${suffix}`}${extension}`
+      );
+      suffix += 1;
+    } while (await exists(destination));
+
+    await fs.rename(sourcePath, destination);
+    console.warn(`Retained upload in UP with status REJECTED_${reason}: ${path.basename(destination)}`);
+    return destination;
   }
 
   async init() {
@@ -103,7 +136,7 @@ export class ImageLibrary {
       ignored: (candidate) => path.basename(candidate).startsWith('.')
     });
     this.watcher.on('add', (filePath) => {
-      if (isMarkedDuplicate(filePath)) return;
+      if (isMarkedUploadFile(filePath)) return;
       if (this.initializing) this.startupAdded.add(filePath);
       else void this.enqueue(filePath);
     });
@@ -114,20 +147,24 @@ export class ImageLibrary {
     });
 
     await this.recoverPending();
-    await this.reconcileOutputFolders();
+    await this.reconcileOutputFolders({ forceSave: true });
     await this.processExistingUploads();
     this.initializing = false;
     for (const filePath of this.startupAdded) void this.enqueue(filePath);
     this.startupAdded.clear();
     this.initialized = true;
+    this.scheduleReconciliation();
     console.log(
-      `Image library ready: ${this.manifest.images.length} images, next PC ID ${this.manifest.nextIds.PC}, next PE ID ${this.manifest.nextIds.PE}.`
+      `Image library ready: ${this.manifest.images.length} images, next PC ID ${this.manifest.nextIds.PC}, next PE ID ${this.manifest.nextIds.PE}; reconciliation every ${this.config.reconciliationIntervalMs} ms.`
     );
   }
 
-  async reconcileOutputFolders() {
+  async reconcileOutputFolders(options = {}) {
+    const startedAt = Date.now();
+    const forceSave = options.forceSave === true;
     const previous = new Map(this.manifest.images.map((image) => [recordKey(image), image]));
     const found = new Map();
+    let scanned = 0;
 
     for (const type of ['PC', 'PE']) {
       const folder = type === 'PC' ? this.directories.pc : this.directories.pe;
@@ -137,12 +174,10 @@ export class ImageLibrary {
         const filePath = path.join(folder, entry.name);
         const match = entry.name.match(ID_WEBP_PATTERN);
         if (!match) {
-          if (IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
-            const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
-            await fs.rename(filePath, destination).catch((error) => {
-              console.warn(`Unable to move unmanaged image ${filePath} to UP: ${error.message}`);
-            });
-          }
+          const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
+          await fs.rename(filePath, destination).catch((error) => {
+            console.warn(`Unable to move unmanaged file ${filePath} to UP: ${error.message}`);
+          });
           continue;
         }
 
@@ -154,32 +189,49 @@ export class ImageLibrary {
           });
           continue;
         }
+
+        const key = imageKey(type, id);
+        if (found.has(key)) {
+          const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
+          await fs.rename(filePath, destination).catch((error) => {
+            console.error(`Duplicate image ID ${type}/${id} could not be moved to UP (${filePath}): ${error.message}`);
+          });
+          continue;
+        }
+
+        const old = previous.get(key);
         try {
-          const metadata = await sharp(filePath, { limitInputPixels: this.config.maxImagePixels }).metadata();
-          if (metadata.format !== 'webp' || !metadata.width || !metadata.height) {
-            const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
-            await fs.rename(filePath, destination).catch((error) => {
-              console.warn(`Invalid WebP could not be moved to UP (${filePath}): ${error.message}`);
-            });
-            continue;
-          }
-          const key = imageKey(type, id);
-          if (found.has(key)) {
-            const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
-            await fs.rename(filePath, destination).catch((error) => {
-              console.error(`Duplicate image ID ${type}/${id} could not be moved to UP (${filePath}): ${error.message}`);
-            });
-            continue;
-          }
-          const old = previous.get(key);
           const stat = await fs.stat(filePath);
-          const unchanged = old && old.size === stat.size && old.mtimeMs === stat.mtimeMs;
-          const outputSha256 = unchanged && old.outputSha256
-            ? old.outputSha256
-            : await fileHash(filePath);
-          const pHash = unchanged && old.pHash
-            ? old.pHash
-            : await computePerceptualHash(filePath, this.config.maxImagePixels);
+          scanned += 1;
+          const unchanged = old &&
+            old.size === stat.size &&
+            old.mtimeMs === stat.mtimeMs &&
+            (old.ctimeMs === undefined || old.ctimeMs === stat.ctimeMs) &&
+            old.outputSha256 &&
+            old.pHash &&
+            old.width &&
+            old.height;
+
+          // v1.1 indexes do not store ctimeMs. Trust their prior validation once
+          // when size/mtime still match, then persist ctimeMs for later cheap scans.
+          // A directory entry plus unchanged stat data avoids decoding and hashing
+          // all 50k images on every periodic reconciliation pass.
+          if (unchanged) {
+            found.set(key, old.ctimeMs === stat.ctimeMs ? old : { ...old, ctimeMs: stat.ctimeMs });
+            continue;
+          }
+
+          const metadata = await sharp(filePath, {
+            limitInputPixels: this.config.maxImagePixels
+          }).metadata();
+          if (metadata.format !== 'webp' || !metadata.width || !metadata.height) {
+            if (old) found.set(key, old);
+            console.warn(`Ignored invalid or non-WebP managed file: ${filePath}`);
+            continue;
+          }
+
+          const outputSha256 = await fileHash(filePath);
+          const pHash = await computePerceptualHash(filePath, this.config.maxImagePixels);
           found.set(key, {
             id,
             type,
@@ -188,28 +240,152 @@ export class ImageLibrary {
             height: metadata.height,
             size: stat.size,
             mtimeMs: stat.mtimeMs,
-            sourceSha256: unchanged && old?.sourceSha256 ? old.sourceSha256 : outputSha256,
+            ctimeMs: stat.ctimeMs,
+            sourceSha256: old?.sourceSha256 || outputSha256,
             outputSha256,
             pHash,
             addedAt: old?.addedAt || stat.birthtime.toISOString()
           });
         } catch (error) {
-          console.warn(`Unable to inspect ${filePath}: ${error.message}`);
+          // Do not release an existing ID because of a transient read/permission error.
+          if (old) found.set(key, old);
+          console.warn(`Unable to inspect managed image ${filePath}; existing index entry was preserved: ${error.message}`);
         }
       }
     }
 
-    this.manifest.images = [...found.values()].sort((a, b) => (
-      a.type.localeCompare(b.type) || a.id - b.id
-    ));
-    await this.save();
+    const changed = forceSave ||
+      previous.size !== found.size ||
+      [...found.entries()].some(([key, record]) => previous.get(key) !== record);
+
+    if (changed) {
+      this.manifest.images = [...found.values()].sort((a, b) => (
+        a.type.localeCompare(b.type) || a.id - b.id
+      ));
+      await this.save();
+    }
+
+    const result = {
+      scanned,
+      indexed: found.size,
+      added: [...found.keys()].filter((key) => !previous.has(key)).length,
+      removed: [...previous.keys()].filter((key) => !found.has(key)).length,
+      changed,
+      durationMs: Date.now() - startedAt
+    };
+    this.lastReconciliationAt = new Date().toISOString();
+    this.lastReconciliationDurationMs = result.durationMs;
+    this.reconciliationCount += 1;
+    return result;
+  }
+
+  scheduleReconciliation() {
+    const interval = this.config.reconciliationIntervalMs;
+    if (this.closed || !Number.isSafeInteger(interval) || interval <= 0) return;
+    if (this.reconciliationTimer) clearTimeout(this.reconciliationTimer);
+    this.reconciliationTimer = setTimeout(() => {
+      this.reconciliationTimer = null;
+      void this.enqueueReconciliation();
+    }, interval);
+    this.reconciliationTimer.unref?.();
+  }
+
+  enqueueReconciliation() {
+    if (this.closed) return Promise.resolve(null);
+    if (this.reconciliationPromise) return this.reconciliationPromise;
+
+    const run = this.queue.then(async () => {
+      if (this.closed) return null;
+      console.log('Starting scheduled PC/PE reconciliation.');
+      const result = await this.reconcileOutputFolders();
+      console.log(
+        `Scheduled reconciliation completed: scanned ${result.scanned}, indexed ${result.indexed}, added ${result.added}, removed ${result.removed}, changed ${result.changed}, duration ${result.durationMs} ms.`
+      );
+      return result;
+    });
+
+    this.reconciliationPromise = run
+      .catch((error) => {
+        console.error(`Scheduled reconciliation failed: ${error.message}`);
+        return null;
+      })
+      .finally(() => {
+        this.reconciliationPromise = null;
+        this.scheduleReconciliation();
+      });
+    this.queue = this.reconciliationPromise;
+    return this.reconciliationPromise;
+  }
+
+  createDuplicateIndex(records) {
+    const index = {
+      exact: new Map(),
+      perceptual: [],
+      bands: Array.from({ length: PHASH_BANDS }, () => new Map())
+    };
+    for (const record of records) this.addToDuplicateIndex(index, record);
+    return index;
+  }
+
+  addToDuplicateIndex(index, record) {
+    if (!['PC', 'PE'].includes(record.type) || !Number.isSafeInteger(record.id)) return;
+    if (record.sourceSha256 && !index.exact.has(record.sourceSha256)) {
+      index.exact.set(record.sourceSha256, record);
+    }
+    if (record.outputSha256 && !index.exact.has(record.outputSha256)) {
+      index.exact.set(record.outputSha256, record);
+    }
+    if (!/^[a-f0-9]{16}$/i.test(record.pHash || '')) return;
+    index.perceptual.push(record);
+    for (let band = 0; band < PHASH_BANDS; band += 1) {
+      const value = record.pHash.slice(band * 2, band * 2 + 2).toLowerCase();
+      const bucket = index.bands[band].get(value) || [];
+      bucket.push(record);
+      index.bands[band].set(value, bucket);
+    }
+  }
+
+  findDuplicate(sourceSha256, pHash, duplicateIndex) {
+    const exact = duplicateIndex.exact.get(sourceSha256);
+    if (exact) return { kind: 'DUPLICATE', image: exact, distance: 0 };
+
+    const threshold = this.config.duplicatePhashMaxDistance ?? 5;
+    if (threshold <= 0 || !pHash) return null;
+
+    // For the default small Hamming threshold, split the 64-bit hash into
+    // eight byte bands. A match within five bits must share at least one band.
+    // This safely narrows 50k records to a much smaller candidate set.
+    let candidates;
+    if (threshold < PHASH_BANDS) {
+      const candidateSet = new Map();
+      for (let band = 0; band < PHASH_BANDS; band += 1) {
+        const value = pHash.slice(band * 2, band * 2 + 2).toLowerCase();
+        for (const record of duplicateIndex.bands[band].get(value) || []) {
+          candidateSet.set(recordKey(record), record);
+        }
+      }
+      candidates = candidateSet.values();
+    } else {
+      candidates = duplicateIndex.perceptual;
+    }
+
+    let best = null;
+    for (const record of candidates) {
+      const distance = perceptualHashDistance(pHash, record.pHash);
+      if (distance <= threshold && (!best || distance < best.distance)) {
+        best = { kind: 'SIMILAR', image: record, distance };
+      }
+    }
+    return best;
   }
 
   async recoverPending() {
     const completed = [];
     const staleKeys = new Set();
     const malformedPending = new Set();
+    const failedKeys = new Set();
     const sourceFilesToRemove = [];
+    const failedSources = [];
 
     for (const pending of [...this.manifest.pending]) {
       if (!Number.isSafeInteger(pending.id) || pending.id < this.manifest.firstImageId ||
@@ -235,11 +411,13 @@ export class ImageLibrary {
           console.warn(`Discarded stale pending image ${pending.type}/${pending.id}; source and output are missing.`);
         }
       } catch (error) {
+        failedKeys.add(recordKey(pending));
+        if (await exists(sourcePath)) failedSources.push(sourcePath);
         console.error(`Could not recover pending image ${pending.type}/${pending.id}: ${error.message}`);
       }
     }
 
-    if (completed.length || staleKeys.size || malformedPending.size) {
+    if (completed.length || staleKeys.size || malformedPending.size || failedKeys.size) {
       const completedKeys = new Set(completed.map(recordKey));
       for (const record of completed) {
         const index = this.manifest.images.findIndex((image) => recordKey(image) === recordKey(record));
@@ -247,27 +425,46 @@ export class ImageLibrary {
         else this.manifest.images.push(record);
       }
       this.manifest.pending = this.manifest.pending.filter(
-        (item) => !malformedPending.has(item) && !completedKeys.has(recordKey(item)) && !staleKeys.has(recordKey(item))
+        (item) => !malformedPending.has(item) &&
+          !completedKeys.has(recordKey(item)) &&
+          !staleKeys.has(recordKey(item)) &&
+          !failedKeys.has(recordKey(item))
       );
       await this.save();
       for (const sourcePath of sourceFilesToRemove) await fs.unlink(sourcePath).catch(() => {});
+      for (const sourcePath of failedSources) {
+        await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((error) => {
+          console.error(`Unable to mark failed recovery input ${sourcePath}: ${error.message}`);
+        });
+      }
     }
   }
 
   async processExistingUploads() {
     const entries = await fs.readdir(this.directories.upload, { withFileTypes: true });
     const files = entries
-      .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && !isMarkedDuplicate(entry.name))
+      .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && !isMarkedUploadFile(entry.name))
       .map((entry) => path.join(this.directories.upload, entry.name))
       .sort((a, b) => a.localeCompare(b));
 
     const prepared = [];
     const reservedRecords = [...this.manifest.images, ...this.manifest.pending];
+    const duplicateIndex = this.createDuplicateIndex(reservedRecords);
 
     for (const sourcePath of files) {
-      const pending = await this.preparePending(sourcePath, reservedRecords);
+      let pending;
+      try {
+        pending = await this.preparePending(sourcePath, reservedRecords, duplicateIndex);
+      } catch (error) {
+        console.error(`Unable to inspect upload ${sourcePath}; retaining it in UP: ${error.message}`);
+        await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
+          console.error(`Unable to mark upload ${sourcePath}: ${markError.message}`);
+        });
+        continue;
+      }
       if (!pending) continue;
       reservedRecords.push(pending);
+      this.addToDuplicateIndex(duplicateIndex, pending);
       prepared.push({ pending, sourcePath });
     }
 
@@ -277,45 +474,34 @@ export class ImageLibrary {
     await this.save();
 
     const completed = [];
-    const sourceFilesToRemove = [];
+    const successfulSources = [];
+    const failed = [];
     for (const { pending, sourcePath } of prepared) {
       try {
         completed.push(await this.createPendingOutput(pending, sourcePath));
-        sourceFilesToRemove.push(sourcePath);
+        successfulSources.push(sourcePath);
       } catch (error) {
-        console.error(`Unable to process ${sourcePath}; it remains in UP: ${error.message}`);
+        failed.push({ pending, sourcePath, error });
+        console.error(`Unable to process ${sourcePath}; it will remain in UP with an error marker: ${error.message}`);
       }
     }
 
-    if (completed.length) {
-      const completedKeys = new Set(completed.map(recordKey));
-      this.manifest.images.push(...completed);
-      this.manifest.pending = this.manifest.pending.filter((item) => !completedKeys.has(recordKey(item)));
-      await this.save();
-      for (const sourcePath of sourceFilesToRemove) await fs.unlink(sourcePath).catch(() => {});
+    const handledKeys = new Set([
+      ...completed.map(recordKey),
+      ...failed.map(({ pending }) => recordKey(pending))
+    ]);
+    if (completed.length) this.manifest.images.push(...completed);
+    this.manifest.pending = this.manifest.pending.filter((item) => !handledKeys.has(recordKey(item)));
+    await this.save();
+
+    for (const sourcePath of successfulSources) {
+      await fs.unlink(sourcePath).catch(() => {});
     }
-  }
-
-  findDuplicate(sourceSha256, pHash, records) {
-    const candidates = records.filter((record) => ['PC', 'PE'].includes(record.type) &&
-      Number.isSafeInteger(record.id));
-
-    const exact = candidates.find((record) =>
-      record.sourceSha256 === sourceSha256 || record.outputSha256 === sourceSha256
-    );
-    if (exact) return { kind: 'DUPLICATE', image: exact, distance: 0 };
-
-    const threshold = this.config.duplicatePhashMaxDistance ?? 5;
-    if (threshold <= 0) return null;
-    let best = null;
-    for (const record of candidates) {
-      if (!record.pHash) continue;
-      const distance = perceptualHashDistance(pHash, record.pHash);
-      if (distance <= threshold && (!best || distance < best.distance)) {
-        best = { kind: 'SIMILAR', image: record, distance };
-      }
+    for (const { sourcePath } of failed) {
+      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((error) => {
+        console.error(`Unable to mark failed upload ${sourcePath}: ${error.message}`);
+      });
     }
-    return best;
   }
 
   async markDuplicate(sourcePath, match) {
@@ -343,35 +529,71 @@ export class ImageLibrary {
 
   async preparePending(
     sourcePath,
-    reservedRecords = [...this.manifest.images, ...this.manifest.pending]
+    reservedRecords = [...this.manifest.images, ...this.manifest.pending],
+    duplicateIndex = this.createDuplicateIndex(reservedRecords)
   ) {
-    if (!(await exists(sourcePath)) || isMarkedDuplicate(sourcePath)) return null;
+    if (!(await exists(sourcePath)) || isMarkedUploadFile(sourcePath)) return null;
     const stat = await fs.stat(sourcePath);
-    if (!stat.isFile() || stat.size === 0) return null;
-    if (stat.size > this.config.maxInputBytes) {
-      console.error(`Image exceeds MAX_INPUT_BYTES and remains in UP: ${sourcePath}`);
+    if (!stat.isFile()) return null;
+    if (stat.size === 0) {
+      await this.markUploadFile(sourcePath, 'EMPTY');
       return null;
     }
-    if (!IMAGE_EXTENSIONS.has(path.extname(sourcePath).toLowerCase())) return null;
-
-    const sourceSha256 = await fileHash(sourcePath);
-    const exactMatch = this.findDuplicate(sourceSha256, null, reservedRecords);
-    if (exactMatch) {
-      await this.markDuplicate(sourcePath, exactMatch);
+    if (stat.size > this.config.maxInputBytes) {
+      await this.markUploadFile(sourcePath, 'TOO_LARGE');
       return null;
     }
 
     let metadata;
     try {
-      metadata = await sharp(sourcePath, { animated: true, limitInputPixels: this.config.maxImagePixels }).metadata();
-      if (!metadata.width || !metadata.height || !metadata.format) throw new Error('Unsupported or invalid image.');
-    } catch (error) {
-      console.error(`Invalid image remains in UP: ${sourcePath}: ${error.message}`);
+      metadata = await sharp(sourcePath, {
+        animated: true,
+        limitInputPixels: this.config.maxImagePixels
+      }).metadata();
+    } catch {
+      await this.markUploadFile(sourcePath, 'NOT_IMAGE');
       return null;
     }
 
-    const pHash = await computePerceptualHash(sourcePath, this.config.maxImagePixels);
-    const similarMatch = this.findDuplicate(sourceSha256, pHash, reservedRecords);
+    if (!metadata.width || !metadata.height || !metadata.format) {
+      await this.markUploadFile(sourcePath, 'NOT_IMAGE');
+      return null;
+    }
+    if (!SUPPORTED_IMAGE_FORMATS.has(metadata.format)) {
+      await this.markUploadFile(sourcePath, 'UNSUPPORTED_FORMAT');
+      return null;
+    }
+
+    // Metadata alone only reads the image header. Decode a small raster to catch
+    // files renamed to .jpg/.png that have a valid-looking header but corrupt data.
+    try {
+      await sharp(sourcePath, {
+        animated: true,
+        limitInputPixels: this.config.maxImagePixels
+      })
+        .rotate()
+        .resize(1, 1, { fit: 'inside' })
+        .toBuffer();
+    } catch {
+      await this.markUploadFile(sourcePath, 'NOT_IMAGE');
+      return null;
+    }
+
+    const sourceSha256 = await fileHash(sourcePath);
+    const exactMatch = this.findDuplicate(sourceSha256, null, duplicateIndex);
+    if (exactMatch) {
+      await this.markDuplicate(sourcePath, exactMatch);
+      return null;
+    }
+
+    let pHash;
+    try {
+      pHash = await computePerceptualHash(sourcePath, this.config.maxImagePixels);
+    } catch {
+      await this.markUploadFile(sourcePath, 'NOT_IMAGE');
+      return null;
+    }
+    const similarMatch = this.findDuplicate(sourceSha256, pHash, duplicateIndex);
     if (similarMatch) {
       await this.markDuplicate(sourcePath, similarMatch);
       return null;
@@ -394,7 +616,7 @@ export class ImageLibrary {
   }
 
   enqueue(filePath) {
-    if (isMarkedDuplicate(filePath) || this.queued.has(filePath)) return this.queue;
+    if (this.closed || isMarkedUploadFile(filePath) || this.queued.has(filePath)) return this.queue;
     this.queued.add(filePath);
     this.queue = this.queue
       .then(() => this.processUpload(filePath))
@@ -404,16 +626,37 @@ export class ImageLibrary {
   }
 
   async processUpload(sourcePath) {
-    const pending = await this.preparePending(sourcePath);
+    const records = [...this.manifest.images, ...this.manifest.pending];
+    const duplicateIndex = this.createDuplicateIndex(records);
+    let pending;
+    try {
+      pending = await this.preparePending(sourcePath, records, duplicateIndex);
+    } catch (error) {
+      console.error(`Unable to inspect upload ${sourcePath}; retaining it in UP: ${error.message}`);
+      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
+        console.error(`Unable to mark upload ${sourcePath}: ${markError.message}`);
+      });
+      return;
+    }
     if (!pending) return;
     this.manifest.pending.push(pending);
     await this.save();
-    const record = await this.createPendingOutput(pending, sourcePath);
-    this.manifest.images.push(record);
-    this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
-    await this.save();
-    if (await exists(sourcePath)) await fs.unlink(sourcePath);
-    console.log(`Imported ${path.basename(sourcePath)} -> ${pending.file}`);
+
+    try {
+      const record = await this.createPendingOutput(pending, sourcePath);
+      this.manifest.images.push(record);
+      this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
+      await this.save();
+      if (await exists(sourcePath)) await fs.unlink(sourcePath);
+      console.log(`Imported ${path.basename(sourcePath)} -> ${pending.file}`);
+    } catch (error) {
+      this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
+      await this.save();
+      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
+        console.error(`Unable to mark failed upload ${sourcePath}: ${markError.message}`);
+      });
+      console.error(`Unable to process ${sourcePath}; the input remains in UP: ${error.message}`);
+    }
   }
 
   async createPendingOutput(pending, sourcePath) {
@@ -423,11 +666,17 @@ export class ImageLibrary {
 
     if (!(await exists(targetPath))) {
       if (!(await exists(sourcePath))) throw new Error('Both pending source and output file are missing.');
-      const metadata = await sharp(sourcePath, { animated: true, limitInputPixels: this.config.maxImagePixels }).metadata();
+      const metadata = await sharp(sourcePath, {
+        animated: true,
+        limitInputPixels: this.config.maxImagePixels
+      }).metadata();
       if (metadata.format === 'webp') {
         await fs.copyFile(sourcePath, temporaryPath, constants.COPYFILE_EXCL);
       } else {
-        await sharp(sourcePath, { animated: true, limitInputPixels: this.config.maxImagePixels })
+        await sharp(sourcePath, {
+          animated: true,
+          limitInputPixels: this.config.maxImagePixels
+        })
           .rotate()
           .webp({ quality: this.config.webpQuality })
           .toFile(temporaryPath);
@@ -448,6 +697,7 @@ export class ImageLibrary {
       height: outputMetadata.height || pending.height,
       size: stat.size,
       mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
       sourceSha256: pending.sourceSha256 || outputSha256,
       outputSha256,
       pHash,
@@ -475,12 +725,27 @@ export class ImageLibrary {
       PE: pe,
       pending: this.manifest.pending.length,
       nextIds: { ...this.manifest.nextIds },
+      reconciliation: {
+        intervalMs: this.config.reconciliationIntervalMs,
+        lastCompletedAt: this.lastReconciliationAt,
+        lastDurationMs: this.lastReconciliationDurationMs,
+        completedRuns: this.reconciliationCount
+      },
       updatedAt: this.manifest.updatedAt
     };
   }
 
   async close() {
-    if (this.watcher) await this.watcher.close();
+    this.closed = true;
+    if (this.reconciliationTimer) {
+      clearTimeout(this.reconciliationTimer);
+      this.reconciliationTimer = null;
+    }
+    if (this.watcher) {
+      await this.watcher.close();
+      this.watcher = null;
+    }
+    await this.queue.catch(() => {});
     this.initialized = false;
   }
 }

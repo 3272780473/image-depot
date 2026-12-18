@@ -54,11 +54,17 @@ Returns the image counts and the next available ID for each category:
     "PC": 1081,
     "PE": 1041
   },
-  "updatedAt": "2026-12-18T00:00:00.000Z"
+  "reconciliation": {
+    "intervalMs": 1800000,
+    "lastCompletedAt": "2026-12-18T00:30:00.000Z",
+    "lastDurationMs": 842,
+    "completedRuns": 2
+  },
+  "updatedAt": "2026-12-18T00:30:00.000Z"
 }
 ```
 
-The PC and PE sequences are independent. There is no longer a single global `nextId`.
+The PC and PE sequences are independent. There is no longer a single global `nextId`. The `reconciliation` object reports the configured interval, last completion time, last duration, and number of completed startup/periodic scans. Set `RECONCILIATION_INTERVAL_MS=0` to disable periodic scans; startup reconciliation still runs.
 
 ## `GET /healthz`
 
