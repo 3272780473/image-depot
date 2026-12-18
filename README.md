@@ -133,13 +133,13 @@ GET /api/stats
 | `MAX_IMAGE_PIXELS` | `60000000` | 单张图片最大像素数 |
 | `MAX_INPUT_BYTES` | `52428800` | 输入文件最大字节数（50 MiB） |
 | `PC_MIN_ASPECT_RATIO` | `1` | 宽高比达到该值归 PC，否则归 PE |
-| `DUPLICATE_PHASH_MAX_DISTANCE` | `6` | pHash 汉明距离阈值（0–64）；0 表示关闭视觉相似检测，仅保留 SHA-256 精确检测 |
+| `DUPLICATE_PHASH_MAX_DISTANCE` | `5` | pHash 汉明距离阈值（0–64）；0 表示关闭视觉相似检测，仅保留 SHA-256 精确检测 |
 | `WATCH_BACKEND` | `auto` | `auto` 或 `polling` |
 | `WATCH_POLLING_INTERVAL` | `500` | polling 模式扫描间隔（毫秒） |
 | `WATCH_STABILITY_MS` | `1500` | 文件大小稳定等待时间（毫秒） |
 | `CORS_ORIGIN` | `*` | CORS 允许来源 |
 
-pHash 阈值越大，检测越宽松，误报风险也越高。默认 6 位差异作为保守的相似候选阈值。NAS 挂载目录对原生文件事件支持不稳定时，可将 `WATCH_BACKEND=polling`。
+pHash 阈值越大，检测越宽松，误报风险也越高。默认 5 位差异作为保守的相似候选阈值。NAS 挂载目录对原生文件事件支持不稳定时，可将 `WATCH_BACKEND=polling`。
 
 ## 从源码运行
 
