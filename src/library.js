@@ -188,7 +188,7 @@ export class ImageLibrary {
             height: metadata.height,
             size: stat.size,
             mtimeMs: stat.mtimeMs,
-            sourceSha256: old?.sourceSha256 || outputSha256,
+            sourceSha256: unchanged && old?.sourceSha256 ? old.sourceSha256 : outputSha256,
             outputSha256,
             pHash,
             addedAt: old?.addedAt || stat.birthtime.toISOString()
