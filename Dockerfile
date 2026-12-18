@@ -1,10 +1,12 @@
 # Runtime image contains only the Node.js runtime, production dependencies and app source.
-FROM docker.m.daocloud.io/library/node:24-bookworm-slim AS dependencies
+ARG NODE_IMAGE=docker.m.daocloud.io/library/node:24-bookworm-slim
+
+FROM ${NODE_IMAGE} AS dependencies
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-FROM docker.m.daocloud.io/library/node:24-bookworm-slim AS runtime
+FROM ${NODE_IMAGE} AS runtime
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
