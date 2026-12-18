@@ -189,7 +189,7 @@ test('detects actual image content regardless of the uploaded filename extension
     const image = fixture.library.manifest.images[0];
     assert.equal(image.file, 'PC/1001.webp');
     assert.equal((await sharp(path.join(fixture.directories.root, image.file)).metadata()).format, 'webp');
-    assert.equal(await fs.readdir(fixture.directories.upload).then((names) => names.length), 0);
+    await waitFor(async () => (await fs.readdir(fixture.directories.upload)).length === 0);
   } finally {
     await fixture.library.close();
     await fs.rm(fixture.dataDir, { recursive: true, force: true });
