@@ -71,7 +71,7 @@ Invalid or oversized files remain in UP and are reported in container logs.
 
 ## Configuration
 
-`DUPLICATE_PHASH_MAX_DISTANCE` defaults to `6`. Set it to `0` to disable perceptual matching while retaining SHA-256 exact matching. Larger thresholds are more permissive and increase false-positive risk.
+`DUPLICATE_PHASH_MAX_DISTANCE` defaults to `5`. Set it to `0` to disable perceptual matching while retaining SHA-256 exact matching. Larger thresholds are more permissive and increase false-positive risk.
 
 ## Runtime dependencies
 
