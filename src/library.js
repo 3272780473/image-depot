@@ -208,6 +208,7 @@ export class ImageLibrary {
   async recoverPending() {
     const completed = [];
     const staleKeys = new Set();
+    const malformedPending = new Set();
     const sourceFilesToRemove = [];
 
     for (const pending of [...this.manifest.pending]) {
@@ -215,6 +216,7 @@ export class ImageLibrary {
           !['PC', 'PE'].includes(pending.type) || typeof pending.sourceName !== 'string' ||
           path.basename(pending.sourceName) !== pending.sourceName) {
         console.error('Ignoring malformed pending index entry.');
+        malformedPending.add(pending);
         if (['PC', 'PE'].includes(pending.type) && Number.isSafeInteger(pending.id)) {
           staleKeys.add(imageKey(pending.type, pending.id));
         }
@@ -245,7 +247,7 @@ export class ImageLibrary {
         else this.manifest.images.push(record);
       }
       this.manifest.pending = this.manifest.pending.filter(
-        (item) => !completedKeys.has(recordKey(item)) && !staleKeys.has(recordKey(item))
+        (item) => !malformedPending.has(item) && !completedKeys.has(recordKey(item)) && !staleKeys.has(recordKey(item))
       );
       await this.save();
       for (const sourcePath of sourceFilesToRemove) await fs.unlink(sourcePath).catch(() => {});
