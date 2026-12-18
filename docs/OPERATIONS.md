@@ -22,6 +22,8 @@ Marked files are ignored during startup processing and live watching. This preve
 
 Default `MAX_INPUT_BYTES=52428800` (50 MiB). Change the variable in `.env`; the Compose files pass it into the container. Recreate the container for a changed environment value to take effect. This is an input file size limit, separate from `MAX_IMAGE_PIXELS`.
 
+`MAX_IMAGE_PIXELS` defaults to `60000000`. Set `MAX_IMAGE_PIXELS=0` in `.env` to disable Sharp's pixel-count check when importing very high-resolution images. The Compose files pass this variable through. This does not disable file-size validation, corrupt-image checks, or Sharp's separate memory-safety features. Disabling the pixel-count check does not create unlimited RAM: very large images can still fail or exhaust the container's available memory. Keep `MAX_INPUT_BYTES` as a separate upload-size guard.
+
 ## Duplicate detection and handling
 
 Every valid image is checked in this order:
