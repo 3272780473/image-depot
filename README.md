@@ -147,8 +147,6 @@ GET /api/stats
 | `WEBP_QUALITY` | `85` | 非 WebP 输入转换质量 |
 | `MAX_INPUT_BYTES` | `52428800` | 单个上传文件最大大小，默认 50 MiB |
 | `MAX_IMAGE_PIXELS` | `60000000` | 单张图片最大像素数；设为 `0` 可关闭 Sharp 像素数量检查 |
-
-将 `MAX_IMAGE_PIXELS=0` 设为 0 时，只关闭 Sharp 的像素数量上限，不会关闭其他图片校验或 50 MiB 文件大小限制，也不会启用 Sharp 的 `unlimited` 内存安全选项。无像素上限不代表物理资源无限：超大图仍可能因 NAS 内存不足或处理时间过长而失败。
 | `PC_MIN_ASPECT_RATIO` | `1` | 宽高比达到该值归 PC，否则归 PE |
 | `DUPLICATE_PHASH_MAX_DISTANCE` | `5` | pHash 汉明距离阈值；0 表示关闭视觉相似检测 |
 | `RECONCILIATION_INTERVAL_MS` | `1800000` | PC/PE 定期扫描周期（毫秒）；默认 30 分钟，0 关闭定时扫描 |
@@ -156,6 +154,8 @@ GET /api/stats
 | `WATCH_POLLING_INTERVAL` | `500` | polling 模式扫描间隔（毫秒） |
 | `WATCH_STABILITY_MS` | `1500` | 文件大小稳定等待时间（毫秒） |
 | `CORS_ORIGIN` | `*` | CORS 允许来源 |
+
+注意：将 `MAX_IMAGE_PIXELS=0` 设为 0 时，只关闭 Sharp 的像素数量上限，不会关闭其他图片校验或 50 MiB 文件大小限制，也不会启用 Sharp 的 `unlimited` 内存安全选项。无像素上限不代表物理资源无限：超大图仍可能因 NAS 内存不足或处理时间过长而失败。
 
 例如调整为每 2 小时扫描一次，并将单图限制调整为 100 MiB；如果需要接收超高分辨率图片，也可以关闭像素数量检查：
 
