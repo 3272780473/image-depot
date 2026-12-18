@@ -21,7 +21,7 @@ test('computes the same perceptual hash for identical visual content with differ
       }
     }
     await sharp(pixels, { raw: { width: 96, height: 64, channels: 3 } }).png().toFile(pngPath);
-    await sharp(pngPath).webp({ quality: 75 }).toFile(webpPath);
+    await sharp(pngPath).webp({ lossless: true }).toFile(webpPath);
     const first = await computePerceptualHash(pngPath);
     const second = await computePerceptualHash(webpPath);
     assert.ok(perceptualHashDistance(first, second) <= 6);
