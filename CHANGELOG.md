@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.0 - Error quarantine, pixel duplicate checks, logs and concurrency
+
+- Move all duplicate, similar, invalid, unsupported, empty, oversized, unmanaged, and processing-failed files into images/error; keep UP exclusively for incoming and pending files.
+- Migrate legacy marked 1.3.0 files from UP into the new error folder on startup without rewriting their original bytes.
+- Add same-dimension streamed RGB pixel comparison after pHash candidate detection, including decoded-pixel SHA-256, MAE, RMSE, maximum channel difference, different-pixel percentage, and PSNR.
+- Distinguish byte-identical duplicates, re-encoded pixel-level duplicates, and visual-similarity candidates; never automatically delete source files.
+- Add per-day timestamped log files, LOG_LEVEL (info/debug/warn/trace/off), and LOG_RETENTION_DAYS cleanup.
+- Add PROCESS_CONCURRENCY (1-32, default 2) with synchronized image ID reservations, pending manifest entries, and commits.
+- Expose configured concurrency, active workers, and queued files in /api/stats.
+- Add a Linux x86_64 portable runtime archive containing Node.js ELF, application files, and Sharp native dependencies; build the Docker image from the same runtime layout.
+- Organize .env.example into commented configuration groups and update operations and API documentation.
+
 ## 1.3.0 - Recursive UP imports and safe directory cleanup
 
 - Recursively scan and watch `UP/` up to configurable `UP_RECURSION_DEPTH` (default 30 nested levels; 0 means root only).
