@@ -20,6 +20,7 @@ function sendJson(response, status, value) {
 
 export function createHttpServer(library, options = {}) {
   const imageDirectories = options.directories || directories;
+  const logger = options.logger || library.logger;
   return http.createServer(async (request, response) => {
     response.setHeader('Access-Control-Allow-Origin', config.corsOrigin);
     response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -31,11 +32,13 @@ export function createHttpServer(library, options = {}) {
       return;
     }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
+      logger?.warn('HTTP method rejected', { method: request.method, path: request.url });
       sendJson(response, 405, { error: 'Method not allowed.' });
       return;
     }
 
     const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
+    logger?.trace('HTTP request received', { method: request.method, path: url.pathname, remoteAddress: request.socket.remoteAddress });
     if (url.pathname === '/healthz') {
       sendJson(response, library.initialized ? 200 : 503, {
         status: library.initialized ? 'ok' : 'starting'
@@ -48,6 +51,7 @@ export function createHttpServer(library, options = {}) {
       return;
     }
     if (url.pathname !== '/api/random' && url.pathname !== '/random') {
+      logger?.debug('HTTP route not found', { path: url.pathname });
       sendJson(response, 404, { error: 'Not found.' });
       return;
     }
@@ -72,10 +76,12 @@ export function createHttpServer(library, options = {}) {
             response.end();
             return;
           }
+          logger?.debug('Random image served', { image: `${image.type}/${image.id}`, path: url.pathname });
           const stream = fs.createReadStream(absolutePath);
           stream.on('error', async (error) => {
             if (!response.headersSent) sendJson(response, 500, { error: 'Unable to read image.' });
             else response.destroy(error);
+            logger?.error('Image stream failed; removing missing index record', { image: `${image.type}/${image.id}`, error: error.message });
             await library.removeMissingImage(image.type, image.id).catch(() => {});
           });
           stream.pipe(response);
@@ -87,6 +93,7 @@ export function createHttpServer(library, options = {}) {
       }
       sendJson(response, 404, { error: `No images available for ${type}.` });
     } catch (error) {
+      logger?.warn('HTTP request rejected', { path: url.pathname, error: error.message });
       sendJson(response, 400, { error: error.message });
     }
   });

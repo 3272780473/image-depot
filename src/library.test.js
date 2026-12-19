@@ -15,12 +15,16 @@ async function createFixture(options = {}) {
     root,
     images: root,
     upload: path.join(root, 'UP'),
+    error: path.join(root, 'error'),
+    logs: path.join(dataDir, 'logs'),
     pc: path.join(root, 'PC'),
     pe: path.join(root, 'PE'),
     index: path.join(dataDir, 'index.json')
   };
   await Promise.all([
     fs.mkdir(directories.upload, { recursive: true }),
+    fs.mkdir(directories.error, { recursive: true }),
+    fs.mkdir(directories.logs, { recursive: true }),
     fs.mkdir(directories.pc, { recursive: true }),
     fs.mkdir(directories.pe, { recursive: true })
   ]);
@@ -31,6 +35,13 @@ async function createFixture(options = {}) {
     maxInputBytes: options.maxInputBytes ?? 50 * 1024 * 1024,
     pcMinAspectRatio: 1,
     duplicatePhashMaxDistance: 5,
+    duplicatePixelCompare: true,
+    duplicatePixelMaeMax: 3,
+    duplicatePixelPsnrMinDb: 35,
+    duplicatePixelCompareChunkRows: 16,
+    processingConcurrency: options.processingConcurrency ?? 2,
+    logLevel: 'off',
+    logRetentionDays: 30,
     reconciliationIntervalMs: options.reconciliationIntervalMs ?? 0,
     watchStabilityMs: 100,
     watchPolling: false,
@@ -99,7 +110,7 @@ test('allocates PC and PE image IDs independently', async () => {
   }
 });
 
-test('keeps an exact duplicate in UP with a category and ID marker', async () => {
+test('moves an exact duplicate into error with a category and ID marker', async () => {
   const fixture = await createFixture();
   try {
     const existing = path.join(fixture.directories.pc, '1001.webp');
@@ -110,10 +121,10 @@ test('keeps an exact duplicate in UP with a category and ID marker', async () =>
     const upload = path.join(fixture.directories.upload, 'renamed-copy.webp');
     await fs.copyFile(existing, upload);
     await waitFor(async () => {
-      const names = await fs.readdir(fixture.directories.upload);
+      const names = await fs.readdir(fixture.directories.error);
       return names.some((name) => name.startsWith('renamed-copy__DUPLICATE_OF_PC_1001'));
     });
-    const names = await fs.readdir(fixture.directories.upload);
+    const names = await fs.readdir(fixture.directories.error);
     assert.equal(names.length, 1);
     assert.match(names[0], /^renamed-copy__DUPLICATE_OF_PC_1001(?:__\d+)?\.webp$/);
     assert.equal(library.manifest.images.length, 1);
@@ -124,7 +135,7 @@ test('keeps an exact duplicate in UP with a category and ID marker', async () =>
   }
 });
 
-test('marks visually matching re-encoded input as similar and never imports it', async () => {
+test('detects visually identical re-encoded input as duplicate and quarantines it', async () => {
   const fixture = await createFixture();
   try {
     const existing = path.join(fixture.directories.pc, '1001.webp');
@@ -135,12 +146,12 @@ test('marks visually matching re-encoded input as similar and never imports it',
     const upload = path.join(fixture.directories.upload, 'same-picture.png');
     await sharp(existing).png().toFile(upload);
     await waitFor(async () => {
-      const names = await fs.readdir(fixture.directories.upload);
-      return names.some((name) => name.startsWith('same-picture__SIMILAR_TO_PC_1001'));
+      const names = await fs.readdir(fixture.directories.error);
+      return names.some((name) => name.startsWith('same-picture__DUPLICATE_OF_PC_1001'));
     });
-    const names = await fs.readdir(fixture.directories.upload);
+    const names = await fs.readdir(fixture.directories.error);
     assert.equal(names.length, 1);
-    assert.match(names[0], /^same-picture__SIMILAR_TO_PC_1001(?:__\d+)?\.png$/);
+    assert.match(names[0], /^same-picture__DUPLICATE_OF_PC_1001(?:__\d+)?\.png$/);
     assert.equal(library.manifest.images.length, 1);
     await library.close();
   } finally {
@@ -157,26 +168,26 @@ test('does not reprocess marked duplicate files after restart', async () => {
     const library = new ImageLibrary({ config: fixture.library.config, directories: fixture.directories });
     await library.init();
     assert.equal(library.manifest.images.length, 0);
-    assert.equal(await fs.stat(marked).then(() => true), true);
-    assert.deepEqual(await fs.readdir(fixture.directories.upload), ['kept__DUPLICATE_OF_PC_1001.webp']);
+    assert.equal(await fs.stat(path.join(fixture.directories.error, path.basename(marked))).then(() => true), true);
+    assert.deepEqual(await fs.readdir(fixture.directories.upload), []);
     await library.close();
   } finally {
     await fs.rm(fixture.dataDir, { recursive: true, force: true });
   }
 });
 
-test('keeps non-image content in UP and marks it without leaving a pending import', async () => {
+test('moves non-image content into error and marks it without leaving a pending import', async () => {
   const fixture = await createFixture();
   try {
     const content = Buffer.from('this is not an image, despite the jpg extension');
     await fs.writeFile(path.join(fixture.directories.upload, 'misleading-photo.jpg'), content);
     await waitFor(async () => {
-      const names = await fs.readdir(fixture.directories.upload);
+      const names = await fs.readdir(fixture.directories.error);
       return names.some((name) => name.startsWith('misleading-photo__REJECTED_NOT_IMAGE'));
     });
-    const name = (await fs.readdir(fixture.directories.upload))[0];
+    const name = (await fs.readdir(fixture.directories.error))[0];
     assert.match(name, /^misleading-photo__REJECTED_NOT_IMAGE\.jpg$/);
-    assert.deepEqual(await fs.readFile(path.join(fixture.directories.upload, name)), content);
+    assert.deepEqual(await fs.readFile(path.join(fixture.directories.error, name)), content);
     assert.equal(fixture.library.manifest.pending.length, 0);
     assert.equal(fixture.library.manifest.images.length, 0);
   } finally {
@@ -189,7 +200,7 @@ test('marks arbitrary non-image files in UP instead of silently ignoring them', 
   const fixture = await createFixture();
   try {
     await fs.writeFile(path.join(fixture.directories.upload, 'notes.txt'), 'not an image');
-    await waitFor(async () => (await fs.readdir(fixture.directories.upload))
+    await waitFor(async () => (await fs.readdir(fixture.directories.error))
       .some((name) => name.startsWith('notes__REJECTED_NOT_IMAGE')));
     assert.equal(fixture.library.manifest.pending.length, 0);
     assert.equal(fixture.library.manifest.images.length, 0);
@@ -215,15 +226,15 @@ test('detects actual image content regardless of the uploaded filename extension
   }
 });
 
-test('retains uploads larger than the configured MAX_INPUT_BYTES threshold', async () => {
+test('quarantines uploads larger than the configured MAX_INPUT_BYTES threshold', async () => {
   const fixture = await createFixture({ maxInputBytes: 32 });
   try {
     const content = Buffer.alloc(128, 0x41);
     await fs.writeFile(path.join(fixture.directories.upload, 'large-upload.png'), content);
-    await waitFor(async () => (await fs.readdir(fixture.directories.upload))
+    await waitFor(async () => (await fs.readdir(fixture.directories.error))
       .some((name) => name.startsWith('large-upload__REJECTED_TOO_LARGE')));
-    const name = (await fs.readdir(fixture.directories.upload))[0];
-    assert.deepEqual(await fs.readFile(path.join(fixture.directories.upload, name)), content);
+    const name = (await fs.readdir(fixture.directories.error))[0];
+    assert.deepEqual(await fs.readFile(path.join(fixture.directories.error, name)), content);
     assert.match(name, /^large-upload__REJECTED_TOO_LARGE\.png$/);
     assert.equal(fixture.library.manifest.pending.length, 0);
     assert.equal(fixture.library.manifest.images.length, 0);
@@ -233,11 +244,11 @@ test('retains uploads larger than the configured MAX_INPUT_BYTES threshold', asy
   }
 });
 
-test('keeps empty uploads in UP with an explicit marker', async () => {
+test('moves empty uploads into error with an explicit marker', async () => {
   const fixture = await createFixture();
   try {
     await fs.writeFile(path.join(fixture.directories.upload, 'empty.png'), Buffer.alloc(0));
-    await waitFor(async () => (await fs.readdir(fixture.directories.upload))
+    await waitFor(async () => (await fs.readdir(fixture.directories.error))
       .some((name) => name.startsWith('empty__REJECTED_EMPTY')));
     assert.equal(fixture.library.manifest.pending.length, 0);
   } finally {
@@ -246,14 +257,14 @@ test('keeps empty uploads in UP with an explicit marker', async () => {
   }
 });
 
-test('leaves a failed image processing attempt in UP with no stale pending reservation', async () => {
+test('moves failed image processing attempts into error with no stale pending reservation', async () => {
   const fixture = await createFixture();
   try {
     fixture.library.createPendingOutput = async () => {
       throw new Error('simulated processing failure');
     };
     await sharp(svgImage('PC')).png().toFile(path.join(fixture.directories.upload, 'processing-error.png'));
-    await waitFor(async () => (await fs.readdir(fixture.directories.upload))
+    await waitFor(async () => (await fs.readdir(fixture.directories.error))
       .some((name) => name.startsWith('processing-error__REJECTED_PROCESSING_ERROR')));
     assert.equal(fixture.library.manifest.pending.length, 0);
     assert.equal(fixture.library.manifest.images.length, 0);
@@ -388,7 +399,7 @@ test('does not process files deeper than the configured UP recursion depth', asy
   }
 });
 
-test('moves nested duplicate and invalid files to UP root, then removes only empty directories', async () => {
+test('moves nested duplicate and invalid files to error, then removes only empty UP directories', async () => {
   const fixture = await createFixture({ upRecursionDepth: 30 });
   let library = fixture.library;
   try {
@@ -414,16 +425,17 @@ test('moves nested duplicate and invalid files to UP root, then removes only emp
     library = new ImageLibrary({ config: library.config, directories: fixture.directories });
     await library.init();
 
-    const rootEntries = await fs.readdir(fixture.directories.upload);
-    assert.equal(rootEntries.filter((name) => name.startsWith('duplicate__DUPLICATE_OF_PC_1001')).length, 2);
-    assert.equal(rootEntries.filter((name) => name.startsWith('bad__REJECTED_NOT_IMAGE')).length, 2);
-    assert.equal(rootEntries.includes('keep-non-empty'), true);
+    const errorEntries = await fs.readdir(fixture.directories.error);
+    const uploadEntries = await fs.readdir(fixture.directories.upload);
+    assert.equal(errorEntries.filter((name) => name.startsWith('duplicate__DUPLICATE_OF_PC_1001')).length, 2);
+    assert.equal(errorEntries.filter((name) => name.startsWith('bad__REJECTED_NOT_IMAGE')).length, 2);
+    assert.equal(uploadEntries.includes('keep-non-empty'), true);
     assert.equal(await fs.stat(path.join(fixture.directories.upload, 'keep-non-empty', '.keep')).then(() => true), true);
     assert.equal(await fs.stat(path.join(fixture.directories.upload, 'batch-a')).then(() => true).catch(() => false), false);
     assert.equal(await fs.stat(path.join(fixture.directories.upload, 'batch-b')).then(() => true).catch(() => false), false);
 
-    const movedInvalid = rootEntries.filter((name) => name.startsWith('bad__REJECTED_NOT_IMAGE'));
-    const contents = await Promise.all(movedInvalid.map((name) => fs.readFile(path.join(fixture.directories.upload, name), 'utf8')));
+    const movedInvalid = errorEntries.filter((name) => name.startsWith('bad__REJECTED_NOT_IMAGE'));
+    const contents = await Promise.all(movedInvalid.map((name) => fs.readFile(path.join(fixture.directories.error, name), 'utf8')));
     assert.deepEqual(contents.sort(), ['invalid-a', 'invalid-b']);
     assert.equal(library.manifest.images.length, 1);
   } finally {
@@ -442,6 +454,40 @@ test('live watcher imports nested files and debounces a final empty-directory cl
     await waitFor(() => fixture.library.manifest.images.length === 1, 8000);
     assert.equal(fixture.library.manifest.images[0].type, 'PE');
     await waitFor(async () => (await fs.readdir(fixture.directories.upload)).length === 0, 8000);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('processes uploads concurrently up to PROCESS_CONCURRENCY without colliding IDs', async () => {
+  const fixture = await createFixture({ processingConcurrency: 2 });
+  try {
+    fixture.library.config.duplicatePhashMaxDistance = 0;
+    let active = 0;
+    let maximumActive = 0;
+    const original = fixture.library.createPendingOutput.bind(fixture.library);
+    fixture.library.createPendingOutput = async (...args) => {
+      active += 1;
+      maximumActive = Math.max(maximumActive, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return await original(...args);
+      } finally {
+        active -= 1;
+      }
+    };
+
+    const colors = ['#ff0000', '#00aa00', '#0000ff', '#ffaa00'];
+    await Promise.all(colors.map((color, index) => {
+      const svg = Buffer.from(`<svg width="160" height="90" xmlns="http://www.w3.org/2000/svg"><rect width="160" height="90" fill="${color}"/><circle cx="${20 + index * 35}" cy="45" r="12" fill="#ffffff"/></svg>`);
+      return sharp(svg).png().toFile(path.join(fixture.directories.upload, `parallel-${index}.png`));
+    }));
+
+    await waitFor(() => fixture.library.manifest.images.length === 4, 10000);
+    assert.equal(maximumActive, 2);
+    assert.equal(new Set(fixture.library.manifest.images.map((image) => image.file)).size, 4);
+    assert.deepEqual(fixture.library.getStats().nextIds, { PC: 1005, PE: 1001 });
   } finally {
     await fixture.library.close();
     await fs.rm(fixture.dataDir, { recursive: true, force: true });

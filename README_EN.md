@@ -1,6 +1,6 @@
 # ImageDepot
 
-ImageDepot is a lightweight image resource management and processing system built around filesystem storage and an atomic JSON index. It supports automatic imports, independent PC/PE numbering, WebP conversion, duplicate detection, rejected-file markers, periodic integrity reconciliation, missing-ID recovery, and hot loading.
+ImageDepot is a lightweight filesystem-backed image processing and delivery service. It uses an atomic JSON index and supports automatic ingestion, PC/PE classification, independent IDs, WebP conversion, three-stage duplicate detection, error quarantine, daily logs, configurable processing concurrency, and a random-image HTTP API.
 
 - [中文文档](README.md)
 - [API reference](docs/API.md)
@@ -9,95 +9,86 @@ ImageDepot is a lightweight image resource management and processing system buil
 
 ## Storage layout
 
-```text
+~~~text
 data/
 ├── index.json
+├── logs/
+│   └── YYYY-MM-DD.log
 └── images/
-    ├── UP/       # incoming files, duplicates, and rejected files
-    ├── PC/       # PC WebP files, e.g. 1001.webp
-    └── PE/       # PE WebP files, e.g. 1001.webp
-```
+    ├── UP/       # New uploads and pending files only
+    ├── PC/       # Indexed PC WebP files
+    ├── PE/       # Indexed PE WebP files
+    └── error/    # Duplicate, invalid, unsupported, oversized and failed files
+~~~
 
-PC and PE have independent ID sequences. Both `PC/1001.webp` and `PE/1001.webp` may exist. An image's identity is the pair `type + id`.
+PC and PE have independent ID sequences. Both PC/1001.webp and PE/1001.webp may exist. Files in error retain their original bytes, are not indexed, and are never automatically deleted.
 
-## Upload validation and rejected-file markers
+## Image processing
 
-The service identifies uploads by file content, not only by filename extension. A supported image with a wrong extension can still be processed. Files that cannot be accepted remain in UP and are renamed with an explicit marker:
+Files copied into UP are watched recursively (default maximum depth 30), checked for stability, validated by actual content, hashed, deduplicated, classified, and converted to WebP. WebP input is preserved byte-for-byte. Other supported formats (JPEG, PNG, GIF, AVIF, TIFF) are converted.
 
-| Condition | Marker |
-|---|---|
-| Not an image or corrupt content | `REJECTED_NOT_IMAGE` |
-| Recognized but unsupported image format | `REJECTED_UNSUPPORTED_FORMAT` |
-| Larger than `MAX_INPUT_BYTES` | `REJECTED_TOO_LARGE` |
-| Empty file | `REJECTED_EMPTY` |
-| Output processing error | `REJECTED_PROCESSING_ERROR` |
+A source file is removed from UP only after its WebP output and index record have been committed.
 
-Marked files are skipped by the startup importer and live watcher, so one bad file cannot repeatedly fail the queue or reserve an image ID. After fixing a file, remove its `__REJECTED_...` filename marker and re-upload it to retry.
+## Three-stage duplicate detection
 
-The default maximum input size is 50 MiB. Configure it with `MAX_INPUT_BYTES` in the `.env` file.
+1. SHA-256 detects byte-identical files.
+2. A 64-bit DCT pHash screens visual candidates using Hamming distance (DUPLICATE_PHASH_MAX_DISTANCE, default 5; 0 disables pHash matching).
+3. Same-dimension pHash candidates can undergo streamed RGB pixel comparison. It computes decoded-pixel SHA-256, MAE, RMSE, maximum channel difference, different-pixel percentage, and PSNR.
 
-`UP_RECURSION_DEPTH` defaults to `30` and controls how many nested directory levels below `UP/` are scanned and watched (`0` means root files only). Valid images are imported normally. Invalid/rejected and duplicate files are moved to the `UP/` root with status markers while preserving their bytes. After a startup batch or a debounced live batch, ImageDepot performs one global bottom-up pass and removes only directories that are confirmed empty. Non-empty and over-depth folders are preserved.
+Decoded pixels are considered identical when their pixel hashes match. A re-encoded duplicate is also classified when both configured criteria are met: MAE at or below DUPLICATE_PIXEL_MAE_MAX (default 3) and PSNR at or above DUPLICATE_PIXEL_PSNR_MIN_DB (default 35 dB). Different-dimension images are not resized to force a pixel match. Candidates not meeting the pixel threshold remain similar-image cases.
 
-`MAX_IMAGE_PIXELS` defaults to `60000000`. Set it to `0` to disable Sharp's pixel-count guard for very high-resolution images. This does not remove the `MAX_INPUT_BYTES` limit or enable Sharp's separate `unlimited` memory-safety option; actual processing remains constrained by available RAM and CPU.
+Pixel data is streamed in bounded row chunks to reduce peak memory. The feature is not semantic AI and may miss heavily cropped, rotated, watermarked, or edited copies.
 
-## Duplicate detection
+Both duplicates and similar candidates are moved into images/error/ and receive filename markers such as DUPLICATE_OF or SIMILAR_TO. Invalid, corrupt, unsupported, empty, oversized, or failed files are moved there with REJECTED_ markers. No file in error is automatically deleted.
 
-Every valid new image is checked across PC and PE:
+## Concurrency and index safety
 
-1. SHA-256 exact matching compares both original-source and stored WebP hashes.
-2. If no exact match exists, a local 64-bit DCT perceptual hash (pHash) is compared using Hamming distance.
-3. Exact duplicates remain in UP with a name such as `original__DUPLICATE_OF_PC_1001.jpg`.
-4. Visually similar candidates remain in UP with a name such as `original__SIMILAR_TO_PE_1001.png`.
+PROCESS_CONCURRENCY controls simultaneous image-processing workers, defaults to 2, and accepts values from 1 to 32. Verification, hashing and conversion can run in parallel. ID reservations, pending records, final index commits and reconciliation are synchronized to prevent ID collisions or index corruption. Higher concurrency increases CPU and memory use.
 
-Duplicate files are not deleted, indexed, converted, or assigned IDs. Marked files are ignored by startup processing and the UP watcher.
+## Daily logs
 
-## Independent category IDs
+Logs are written to one file per local calendar day: data/logs/YYYY-MM-DD.log. Each line contains an ISO timestamp, level, action, and structured context.
 
-PC and PE each start at `FIRST_IMAGE_ID`, and each category reuses its own smallest missing number. The same numeric value can be present in both folders.
+- LOG_LEVEL: info, debug, warn, trace, or off.
+- LOG_RETENTION_DAYS: defaults to 30 calendar days; 0 disables automatic cleanup.
 
-## WebP output
+## Configuration
 
-A valid WebP input is copied byte-for-byte without re-encoding. Other supported formats (`jpeg`, `png`, `gif`, `avif`, `tiff`) are converted to WebP by Sharp. All indexed image files therefore use the `.webp` extension and format.
-
-## Periodic reconciliation and large libraries
-
-The service scans PC and PE once at startup, then every 30 minutes by default:
-
-- New numbered WebP files are adopted into the index.
-- Missing files are removed from the index, releasing their category-specific ID.
-- The next upload in that category can reuse the smallest gap.
-- The scan is serialized with uploads. The next interval starts only after the previous scan finishes, so scans never overlap.
-- Unchanged records are retained using file size, modification time, and change time. Previously computed hashes and dimensions are reused instead of decoding every image on each pass.
-
-There is no hard-coded total-image limit. Around 50,000 images is the planned operating scale, but actual full-scan time depends on the filesystem and storage IOPS; it has not been benchmarked on every NAS model. Set `RECONCILIATION_INTERVAL_MS=0` to disable periodic scans while retaining the startup scan.
+Use the grouped `.env.example` file as a starting point. In addition to the image and duplicate thresholds, the key settings are HOST, PORT, PROCESS_CONCURRENCY, LOG_LEVEL, and LOG_RETENTION_DAYS. DATA_DIR defaults to `./data` for portable mode; Docker mounts the host data directory at `/data` inside the container.
 
 ## Docker quick start
 
-```bash
-mkdir -p data/images/{UP,PC,PE}
+~~~bash
+mkdir -p data/images/{UP,PC,PE,error} data/logs
 cp .env.example .env
 docker compose up -d --build
-```
+~~~
 
-## Random image delivery API
+The GHCR image is ghcr.io/3272780473/image-depot. Pin a release tag or SHA digest for production use.
 
-```text
-GET /api/random?type=PC&t=1730000000000
-GET /api/random?type=PE&t=1730000000000
-GET /api/random?type=auto&t=1730000000000
-```
+## Linux x86_64 portable runtime
 
-- `PC` and `PE` explicitly select a category.
-- `auto` (also the default) selects PE for mobile User-Agent strings and PC otherwise.
-- `t` is an optional cache-busting timestamp.
-- Responses include `X-Image-ID`, `X-Image-Type`, and `X-Image-Key`.
-- The endpoint returns raw `image/webp` bytes and sends `no-store` cache headers.
+The portable tarball contains a Linux x86_64 Node.js ELF runtime, ImageDepot JavaScript, Sharp native dependencies and a launcher. It does not require Node.js to be installed on the host. It is a portable runtime directory, not a single statically linked ImageDepot ELF binary, because Sharp includes native platform modules.
 
-Other endpoints: `GET /healthz` and `GET /api/stats`. Stats include the reconciliation interval and most recent scan duration.
+Build on Linux x86_64 with Node.js 24, npm and tar:
 
-## Runtime dependencies
+~~~bash
+npm ci
+npm run build:linux:x64
+~~~
 
-- `sharp` for image inspection, pixel decoding, pHash extraction, and WebP conversion.
-- `chokidar` for cross-platform UP directory watching and write-stability detection.
+Extract the generated archive, copy .env.example to .env, configure it, then run ./image-depot. The bundle targets Linux x86_64 with glibc. Docker is built from the same runtime layout and production dependencies.
 
-See [README.md](README.md) for the complete Chinese configuration and deployment guide.
+## API
+
+~~~text
+GET /api/random?type=PC
+GET /api/random?type=PE
+GET /api/random?type=auto
+GET /api/stats
+GET /healthz
+~~~
+
+The random endpoint returns WebP bytes with no-store cache headers. Responses include X-Image-ID, X-Image-Type, and X-Image-Key. Stats include image counts, next IDs, reconciliation state, and current processing worker/queue counters.
+
+See docs/OPERATIONS.md for all environment variables, recursive UP behavior, log retention, and runtime operations.

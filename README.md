@@ -1,89 +1,129 @@
 # ImageDepot
 
-ImageDepot 是一个轻量的图片资源管理与自动处理系统。它以文件目录和 `index.json` 为核心，支持图片自动导入、分类、独立编号、WebP 转换、重复识别、错误文件标记、定期完整性扫描、缺号修复和热加载，并通过 HTTP API 提供随机图片服务。
+ImageDepot 是一个轻量的图片资源管理与自动处理系统。它以文件系统和原子更新的 JSON 索引为核心，支持图片自动导入、PC/PE 分类、独立编号、WebP 转换、三级重复检测、错误隔离、分级日志、并发处理和随机图片 HTTP API。
 
 [English README](README_EN.md) · [API 文档](docs/API.md) · [部署与维护](docs/OPERATIONS.md) · [更新日志](CHANGELOG.md)
 
-## 设计目标
+## 主要特性
 
-- **不使用 MySQL/SQLite/Redis**：只用文件系统和一个原子更新的 JSON 索引。
-- **不提供管理后台、不包含爬虫**：通过目录管理图片。
-- **热加载**：递归监听 `UP/`，新图片稳定写入后自动处理；默认扫描根目录及最多 30 层子目录。
-- **启动修复和定期扫描**：启动时以及默认每 30 分钟扫描 PC/PE，核对磁盘文件和 `index.json`；发现新增文件会补登记，发现文件缺失会移除对应索引并释放编号。
-- **扫描不重叠**：扫描与上传共用串行任务队列；每轮扫描结束后才开始计算下一轮 30 分钟间隔，不会因扫描耗时超过周期而重叠执行。
-- **大图库优化**：未变化的图片只进行目录枚举和文件 stat 检查，复用索引中的哈希、pHash 和尺寸信息，避免每轮重新解码 5 万张图片。
-- **分类独立编号**：PC、PE 分别从 `FIRST_IMAGE_ID` 开始编号，各自复用本分类最小缺号；两个分类允许出现相同数字。
-- **精确去重和视觉相似检测**：使用 SHA-256 与本地 pHash；重复图片留在 UP 并标注匹配对象。
-- **错误文件隔离标记**：根据文件真实内容识别图片；空文件、非图片、伪装成图片格式的无效文件、超过大小限制的文件会移动到 `UP/` 根目录并改名标记，不会反复失败或占用编号。
-- **递归目录整理**：支持配置 UP 最大递归层数；成功图片从原目录移除，无效文件和重复图片保留原始字节并移动到 UP 根目录；整批处理完成后统一自底向上检查所有子目录，仅删除确认为空的目录。
-- **WebP**：输入本身为有效 WebP 时按原始字节复制，不重新编码；其他受支持图片格式统一转换为 WebP。
-- **不缓存**：API 响应使用 `no-store` 等响应头；请求 URL 可带 `t=时间戳`，便于绕过不按响应头执行缓存策略的中间层。
-- **轻量 Docker**：最终镜像仅复制运行源码和生产依赖，不包含 Git 历史、测试、文档、图片数据或开发依赖。
+- 不依赖 MySQL、SQLite 或 Redis；图片文件由目录管理，索引存储在 `index.json`。
+- UP 支持递归扫描和热监听，默认最大 30 层目录。
+- 图片按方向分为 PC 和 PE，两类编号独立，使用各自最小缺号。
+- SHA-256、64 位 DCT pHash、像素级 RGB 三层去重。
+- 无效、损坏、不支持、超限、重复、相似和转换失败文件统一隔离到 `images/error/`；UP 只保留新上传和待处理文件。
+- 按天生成独立日志文件，支持日志级别与保留天数。
+- 可配置并发处理数量，默认同时处理 2 张图片。
+- 支持 Linux x86_64 便携运行包，也提供基于同一运行程序构建的 Docker 镜像。
 
-## 目录结构
+## 数据目录
 
 ```text
 data/
 ├── index.json
+├── logs/
+│   └── YYYY-MM-DD.log
 └── images/
-    ├── UP/       # 新图片、重复图片、错误文件；运行时持续监听
-    ├── PC/       # PC WebP，例如 1001.webp、1002.webp
-    └── PE/       # PE WebP，例如 1001.webp、1002.webp
+    ├── UP/       # 新上传及等待处理的文件
+    ├── PC/       # 已入库的横图/方图 WebP
+    ├── PE/       # 已入库的竖图 WebP
+    └── error/    # 重复、相似、无效、超限、转换失败等文件
 ```
 
-PC 和 PE 使用独立编号。以下文件可以同时存在：
+PC 和 PE 使用独立编号，因此 `PC/1001.webp` 和 `PE/1001.webp` 可以同时存在。错误文件会保留原始字节并追加状态标记，不会自动删除，也不会进入图库索引。
 
-```text
-PC/1001.webp
-PE/1001.webp
-```
+## 图片处理流程
 
-图片完整身份由 `type + id` 组成，例如 `PC:1001` 和 `PE:1001`，而不是单独的数字。
+1. 文件进入 `images/UP/` 后，等待文件大小稳定。
+2. 验证实际图片内容、格式、文件大小和可解码性；不信任文件扩展名。
+3. 计算输入文件 SHA-256 和 64 位 DCT pHash。
+4. 先按 SHA-256 检查完全相同的文件。
+5. 未命中时按 pHash 汉明距离筛选候选；候选同尺寸时，进一步使用分块 RGB 解码像素比较，计算像素 SHA-256、MAE、RMSE、最大通道差异、不同像素比例和 PSNR。
+6. 精确重复或达到重新编码重复阈值的文件移入 `images/error/` 并标记 `DUPLICATE_OF`；未达到像素重复阈值但 pHash 相似的文件标记 `SIMILAR_TO`。原图均保留，不会自动删除。
+7. 其余有效图片按方向分类，分配本分类最小缺号，并统一转成 WebP。有效 WebP 输入按原始字节保存。
+8. 输出文件和索引成功提交后，才从 UP 删除源文件。
 
-## 重复图片处理
+### 重复检测
 
-新图片进入 `UP/` 后，系统依次执行：
-
-1. SHA-256 精确比较：同时比较已登记图片的原始文件哈希和输出 WebP 哈希。
-2. pHash 视觉相似比较：在精确哈希不匹配时，比较 64 位感知哈希的汉明距离。
-3. 未重复图片正常分类、分配本分类编号并转换/保留 WebP。
-4. 精确重复图片留在 UP，命名为 `原文件名__DUPLICATE_OF_PC_1001.ext`。
-5. 视觉相似图片留在 UP，命名为 `原文件名__SIMILAR_TO_PE_1001.ext`。
-
-重复文件不会被删除、转换、登记到索引或分配编号。带有重复标记的文件在启动扫描和热监听中都会被跳过。
-
-## UP 文件验证与状态标记
-
-ImageDepot 不再仅凭文件扩展名判断文件是不是图片，而是读取文件内容并尝试由 Sharp 解码。真实格式受支持的图片，即使文件扩展名写错，也可以正常处理；其他文件不会进入转换流程。
-
-以下文件会保留在 `UP/`，并自动改名以便区分：
-
-| 文件状态 | 文件名标记 | 说明 |
+| 层级 | 方法 | 说明 |
 |---|---|---|
-| 不是图片/内容损坏 | `REJECTED_NOT_IMAGE` | 例如文本文件伪装成 JPG、损坏的图片 |
-| 图片格式不支持 | `REJECTED_UNSUPPORTED_FORMAT` | 内容可识别，但不在支持格式范围 |
-| 超过大小限制 | `REJECTED_TOO_LARGE` | 默认超过 50 MiB |
-| 空文件 | `REJECTED_EMPTY` | 文件长度为 0 |
-| 处理过程异常 | `REJECTED_PROCESSING_ERROR` | 例如写入输出文件失败 |
+| 1 | SHA-256 | 文件字节完全相同时直接识别 |
+| 2 | pHash | 64 位 DCT 感知哈希，按汉明距离筛选视觉近似候选 |
+| 3 | RGB 像素比较 | 同尺寸候选按分块方式解码比较，识别不同 WebP 编码/压缩版本 |
 
-这些标记文件不会反复进入处理队列，也不会占用图片编号。修正文件后，手动从文件名中去掉 `__REJECTED_...` 标记并重新命名/投放，即可再次处理。标记不会自动去除，避免损坏文件或临时故障导致后台反复重试。
+像素级比较默认阈值为 MAE ≤ 3 且 PSNR ≥ 35 dB；像素完全一致时直接视为重复。尺寸不同或未达到阈值的候选不会被判定为重新编码重复，而是保留为相似候选。阈值可通过 `.env` 调整。它不是 AI 语义识别；明显裁剪、复杂旋转或内容编辑可能漏检。任何重复候选都只移动到 error，不会自动删除。
 
-## 定期完整性扫描
+像素比较使用有界行块读取，不同时把两张完整解码图像载入内存。较高的处理并发仍会提高总内存占用，请按 NAS 资源调整。
 
-- 默认启动时先扫描一次 PC/PE；运行期间每隔 30 分钟再扫描一次。
-- 扫描比较目录中的编号 WebP 文件与索引，新增文件补入索引，缺失文件释放其所属分类的编号。
-- 下一张上传图片会使用本分类当前最小缺号；扫描不会生成虚假的占位图片。
-- 扫描与上传任务串行执行，并且使用“完成后再等待周期”的调度方式，不会出现多个扫描任务同时运行。
-- 对于未变化的文件，使用文件大小、修改时间、变更时间判断并复用已存哈希/pHash，不会每轮重复解码所有图片。
+## 错误隔离
 
-默认 30 分钟是针对长期运行图库的折中值。5 万张图片时，扫描仍然需要检查文件系统中的条目，耗时会随磁盘性能和文件数量增长；这里没有硬编码 5 万张的上限，但尚不能把某台 NAS 的 5 万文件扫描耗时视为已实测保证。可以把周期调大以减少磁盘检查频率，也可以设为 0 关闭定时扫描（启动扫描仍保留）。
+以下文件移入 `data/images/error/`，原始文件内容保留：
 
-## 快速启动（Docker）
+| 标记 | 原因 |
+|---|---|
+| `DUPLICATE_OF` | SHA-256 或像素级判定为重复 |
+| `SIMILAR_TO` | pHash 命中但未达到像素重复阈值 |
+| `REJECTED_NOT_IMAGE` | 非图片、图片损坏或无法解码 |
+| `REJECTED_UNSUPPORTED_FORMAT` | 格式可识别但不支持 |
+| `REJECTED_TOO_LARGE` | 超过单文件大小限制 |
+| `REJECTED_EMPTY` | 空文件 |
+| `REJECTED_PROCESSING_ERROR` | 转换、写出或提交过程失败 |
+
+升级到 1.4.0 时，启动扫描会把 1.3.0 留在 UP 根目录中、带有旧状态标记的文件迁移到 error。error 不会被 UP watcher 监听；修复后请手动取出文件、移除标记，再重新放入 UP。
+
+## 并发与索引安全
+
+`PROCESS_CONCURRENCY` 控制同时处理的图片数量，范围 1–32，默认 2。文件读取、哈希和图像转换可以并行执行；编号预留、pending 记录、索引提交和定期目录校验由互斥队列保护，避免并发任务分配相同编号或覆盖索引。定期校验会等待当前上传任务完成后再执行。
+
+## 日志
+
+日志存放在 `data/logs/YYYY-MM-DD.log`，每个自然日单独一个文件。每行包括 ISO 时间戳、级别、动作和结构化详情。
+
+- `LOG_LEVEL=trace`：记录最详细的请求和处理活动。
+- `LOG_LEVEL=debug`：记录调试、普通信息、警告和错误。
+- `LOG_LEVEL=info`：默认级别。
+- `LOG_LEVEL=warn`：只记录警告和错误。
+- `LOG_LEVEL=off`：关闭文件日志。
+- `LOG_RETENTION_DAYS=30`：保留最近 30 天的日志；设为 0 表示关闭自动清理。
+
+日志不会按天合并，清理只针对符合 `YYYY-MM-DD.log` 格式的日志文件，不会删除其他文件。
+
+## 配置
+
+复制 `.env.example` 为 `.env`。每个主配置项目前都有分组注释，子项使用行尾注释。常用配置：
+
+| 变量 | 默认值 | 说明 |
+|---|---:|---|
+| `HOST` | `0.0.0.0` | HTTP 监听地址 |
+| `PORT` | `3000` | HTTP 监听端口 |
+| `DATA_DIR` | `./data` | 数据根目录 |
+| `FIRST_IMAGE_ID` | `1001` | PC、PE 各自的起始编号 |
+| `WEBP_QUALITY` | `85` | 非 WebP 输入转换质量 |
+| `MAX_INPUT_BYTES` | `52428800` | 单张输入最大 50 MiB |
+| `MAX_IMAGE_PIXELS` | `60000000` | Sharp 像素数限制，0 关闭该项限制 |
+| `PROCESS_CONCURRENCY` | `2` | 同时处理图片数，范围 1–32 |
+| `UP_RECURSION_DEPTH` | `30` | UP 最大子目录层数；0 仅根目录 |
+| `UP_DIRECTORY_CLEANUP_DELAY_MS` | `10000` | 嵌套文件处理完成后清理空目录的等待时间 |
+| `DUPLICATE_PHASH_MAX_DISTANCE` | `5` | pHash 汉明距离阈值；0 关闭 pHash |
+| `DUPLICATE_PIXEL_COMPARE` | `true` | 是否对 pHash 候选进行像素比较 |
+| `DUPLICATE_PIXEL_MAE_MAX` | `3` | 重新编码重复图最大 MAE |
+| `DUPLICATE_PIXEL_PSNR_MIN_DB` | `35` | 重新编码重复图最低 PSNR |
+| `DUPLICATE_PIXEL_COMPARE_CHUNK_ROWS` | `128` | 每次像素比较读取的行数 |
+| `LOG_LEVEL` | `info` | `info/debug/warn/trace/off` |
+| `LOG_RETENTION_DAYS` | `30` | 日志保留天数；0 不自动删除 |
+| `RECONCILIATION_INTERVAL_MS` | `1800000` | PC/PE 完整性校验间隔；0 关闭定时校验 |
+| `WATCH_BACKEND` | `auto` | 文件监控后端；可设为 `polling` |
+| `WATCH_POLLING_INTERVAL` | `500` | polling 扫描间隔 |
+| `WATCH_STABILITY_MS` | `1500` | 文件写入稳定等待时间 |
+| `CORS_ORIGIN` | `*` | CORS 允许来源 |
+
+设置 `MAX_IMAGE_PIXELS=0` 只关闭 Sharp 的像素数量限制，并不代表内存和 CPU 无限；保留 `MAX_INPUT_BYTES` 文件大小限制，并根据图片尺寸调整并发数。
+
+## Docker 部署
 
 ```bash
 git clone https://github.com/3272780473/image-depot.git
 cd image-depot
-mkdir -p data/images/{UP,PC,PE}
+mkdir -p data/images/{UP,PC,PE,error} data/logs
 cp .env.example .env
 docker compose up -d --build
 ```
@@ -94,114 +134,49 @@ docker compose up -d --build
 docker compose logs -f image-depot
 ```
 
-把 JPG、PNG、WebP、GIF、AVIF 或 TIFF 图片复制到 `data/images/UP/`，处理完成后会进入 PC 或 PE；重复图片和无效文件会留在 UP 并附加状态标记。
+GHCR 镜像：`ghcr.io/3272780473/image-depot`。正式环境建议固定使用发布版本或 SHA tag，而不是依赖可变的 `latest`。
 
-## API
+## Linux x86_64 便携运行包
 
-### 随机图片
+该发行包包含 x86_64 Linux Node.js ELF 运行时、ImageDepot JavaScript、Sharp 原生依赖和启动脚本。宿主机无需单独安装 Node.js。它是可直接运行的便携运行目录，不是将 Sharp 原生依赖静态链接进单一 ImageDepot ELF 文件。
 
-```text
-GET /api/random?type=PC&t=1730000000000
-GET /api/random?type=PE&t=1730000000000
-GET /api/random?type=auto&t=1730000000000
-```
-
-- `type=PC`：只从 PC 图片中随机选择。
-- `type=PE`：只从 PE 图片中随机选择。
-- `type=auto` 或不传：根据 User-Agent 判断；移动设备选择 PE，其他设备选择 PC。
-- `t`：可选时间变量。服务端不使用该值计算图片，只用于让调用方生成不同 URL。
-- 成功时直接返回 `image/webp` 二进制内容。
-- 响应头包含 `X-Image-ID`、`X-Image-Type` 和组合身份 `X-Image-Key`；下载文件名为 `PC-1001.webp` 或 `PE-1001.webp`。
-- 无对应类别图片时返回 `404` JSON。
-
-### 状态与统计
-
-```text
-GET /healthz
-GET /api/stats
-```
-
-统计接口使用 `nextIds.PC` 和 `nextIds.PE` 分别返回下一个编号，并返回扫描周期、最近一次扫描时间和耗时。详细参数见 [docs/API.md](docs/API.md)。
-
-## 图片处理规则
-
-1. 启动时读取 `index.json`；旧版 v1 索引会自动迁移到 v2，不重命名、不移动现有图片。
-2. 恢复索引中未完成的导入，再扫描 PC/PE 目录；磁盘文件存在但索引没有的图片会补登记。
-3. 图片身份使用 `type + id`，因此 PC/PE 目录可以同时有 `1001.webp`。
-4. PC、PE 各自优先使用本分类最小缺失编号。
-5. 启动时递归扫描 `UP/`（默认最多 30 层），处理待处理图片；运行期间继续递归监听。
-6. 上传文件根据真实内容验证，不只看扩展名；无效文件移动到 UP 根目录并用状态标记避免重复处理。
-7. 重复图片移动到 UP 根目录标记保留；处理一批文件后统一检查并删除空子目录。
-7. 重复检测跨 PC/PE 分类执行，避免同一张图因方向分类或路径不同而重复入库。
-8. WebP 保留原始字节；其他受支持格式通过 Sharp 转换为 WebP。
-9. 最终文件先写入临时文件，再改名为正式编号文件，随后原子更新 `index.json`。
-10. 运行期间定期扫描 PC/PE 与索引；同一时刻只允许一轮扫描，且与上传处理串行。
-
-## 配置
-
-复制 `.env.example` 为 `.env`。Docker Compose 会读取当前目录的 `.env` 并将下列变量传入容器。
-
-| 变量 | 默认值 | 说明 |
-|---|---:|---|
-| `PORT` | `3000` | HTTP 端口 |
-| `DATA_DIR` | `./data` | 数据根目录 |
-| `FIRST_IMAGE_ID` | `1001` | PC、PE 各自的初始编号 |
-| `WEBP_QUALITY` | `85` | 非 WebP 输入转换质量 |
-| `MAX_INPUT_BYTES` | `52428800` | 单个上传文件最大大小，默认 50 MiB |
-| `MAX_IMAGE_PIXELS` | `60000000` | 单张图片最大像素数；设为 `0` 可关闭 Sharp 像素数量检查 |
-| `UP_RECURSION_DEPTH` | `30` | UP 根目录以下最多递归的目录层数；`0` 表示只处理根目录文件 |
-| `UP_DIRECTORY_CLEANUP_DELAY_MS` | `10000` | 运行期间最后一个子目录文件处理后，等待多少毫秒再执行一次统一空目录清理 |
-| `PC_MIN_ASPECT_RATIO` | `1` | 宽高比达到该值归 PC，否则归 PE |
-| `DUPLICATE_PHASH_MAX_DISTANCE` | `5` | pHash 汉明距离阈值；0 表示关闭视觉相似检测 |
-| `RECONCILIATION_INTERVAL_MS` | `1800000` | PC/PE 定期扫描周期（毫秒）；默认 30 分钟，0 关闭定时扫描 |
-| `WATCH_BACKEND` | `auto` | `auto` 或 `polling` |
-| `WATCH_POLLING_INTERVAL` | `500` | polling 模式扫描间隔（毫秒） |
-| `WATCH_STABILITY_MS` | `1500` | 文件大小稳定等待时间（毫秒） |
-| `CORS_ORIGIN` | `*` | CORS 允许来源 |
-
-UP 目录规则：根目录文件始终处理；`UP_RECURSION_DEPTH=30` 时，最多处理 30 层子目录中的文件。深度以 `UP/` 为 0 计算，第一层子目录为 1。超出深度的内容保留不动。无效/损坏/超限文件和重复图片会移动到 `UP/` 根目录并附加状态标记，原文件字节不变。每批启动导入结束，或运行期间一批嵌套文件处理完成后，程序会统一扫描目录树，再从最深层开始删除仍为空的目录；含有文件、隐藏文件或符号链接的目录不会删除。
-
-注意：将 `MAX_IMAGE_PIXELS=0` 设为 0 时，只关闭 Sharp 的像素数量上限，不会关闭其他图片校验或 50 MiB 文件大小限制，也不会启用 Sharp 的 `unlimited` 内存安全选项。无像素上限不代表物理资源无限：超大图仍可能因 NAS 内存不足或处理时间过长而失败。
-
-例如调整为每 2 小时扫描一次，并将单图限制调整为 100 MiB；如果需要接收超高分辨率图片，也可以关闭像素数量检查：
-
-```dotenv
-MAX_INPUT_BYTES=104857600
-MAX_IMAGE_PIXELS=0
-RECONCILIATION_INTERVAL_MS=7200000
-```
-
-修改 `.env` 后需要重新创建容器以应用环境变量。NAS 挂载目录对原生文件事件支持不稳定时，可将 `WATCH_BACKEND=polling`。
-
-## 从源码运行
-
-需要 Node.js `20.19+`。
+从源码构建（需要 Linux x86_64、Node.js 24、npm、tar）：
 
 ```bash
-npm install
-npm test
-npm run check
-npm start
+npm ci
+npm run build:linux:x64
 ```
 
-## GitHub 与 Docker 发布
-
-推送到 `main` 后，GitHub Actions 执行测试、语法检查、构建并发布 GHCR 镜像：
+生成文件：
 
 ```text
-ghcr.io/3272780473/image-depot:latest
+dist/image-depot-linux-x86_64-v1.4.0.tar.gz
 ```
 
-NAS 正式环境只需拉取并部署 GHCR 镜像。
+解压后复制 `.env.example` 为 `.env`，调整 `DATA_DIR`，然后运行：
 
-## 数据备份与升级
+```bash
+tar -xzf image-depot-linux-x86_64-v1.4.0.tar.gz
+cd image-depot-linux-x86_64
+cp .env.example .env
+./image-depot
+```
 
-升级前备份整个 `data/` 目录，包括 `index.json` 和 `images/`。索引 v1 到 v2 迁移会在启动时自动完成：保留所有现有 PC/PE 文件名及 ID，只将全局 `nextId` 改为分类独立的 `nextIds`。建议先在测试副本上验收升级，然后再替换正式容器。
+运行包目标为 Linux x86_64 / glibc。Docker 镜像与便携运行包使用相同 Node.js 和生产依赖布局。
 
-## 限制说明
+## HTTP API
 
-- PC/PE 自动分类仅使用图片方向作为默认启发式规则，不等同于真正识别设备用途。
-- pHash 不是图像语义 AI；明显裁剪、复杂旋转、拼接、文字/水印覆盖等情况可能漏检或误判。相似匹配只会标记为 `SIMILAR_TO` 并留在 UP，不会自动删除。
-- 应用没有固定图片总数上限；约 5 万张是计划运行规模。定期目录扫描耗时仍取决于文件系统、磁盘随机读取性能和实际目录规模。
-- 当前为单实例设计；不要同时启动多个容器读写同一个 `DATA_DIR`。
-- 动画 GIF 会由 Sharp 按其输入处理设置生成 WebP；上线前应使用实际动画样本验收播放效果。
+- `GET /api/random?type=PC`
+- `GET /api/random?type=PE`
+- `GET /api/random?type=auto`
+- `GET /api/stats`
+- `GET /healthz`
+
+随机图片 API 返回 WebP 原始字节，并使用 no-store 响应头。响应包含 `X-Image-ID`、`X-Image-Type` 和 `X-Image-Key`。详情见 [API 文档](docs/API.md)。
+
+## 注意事项
+
+- `index.json` 和图片目录必须位于持久化存储。
+- 同一个 `DATA_DIR` 只允许一个 ImageDepot 实例写入；不支持多个副本共享同一数据目录。
+- 无效和重复文件会长期保留在 error，用户确认后再手动清理。
+- 高像素图片与较高并发会增加内存峰值，建议先从默认并发 2 开始，根据 NAS 实测调整。

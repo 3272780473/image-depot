@@ -9,6 +9,8 @@ import { classifyImage } from './classifier.js';
 import { findFirstMissingId, imageKey } from './id.js';
 import { computePerceptualHash, perceptualHashDistance } from './phash.js';
 import { createEmptyManifest, readManifest, writeManifestAtomic } from './manifest.js';
+import { DailyLogger } from './logger.js';
+import { comparePixelImages, isReencodedDuplicate } from './pixel-compare.js';
 
 const SUPPORTED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp', 'gif', 'avif', 'tiff']);
 const ID_WEBP_PATTERN = /^(\d+)\.webp$/i;
@@ -90,6 +92,20 @@ export class ImageLibrary {
     this.lastReconciliationDurationMs = null;
     this.reconciliationCount = 0;
     this.uploadDirectoryCleanupTimer = null;
+    this.logger = options.logger || new DailyLogger({ directory: this.directories.logs || path.join(this.config.dataDir || './data', 'logs'), level: this.config.logLevel || 'info', retentionDays: this.config.logRetentionDays ?? 30 });
+    this.reservationQueue = Promise.resolve();
+    this.uploadQueue = [];
+    this.activeWorkers = 0;
+    this.activeTasks = new Set();
+    this.uploadsPaused = false;
+  }
+
+  withReservationLock(task) {
+    const run = this.reservationQueue.then(task, task);
+    this.reservationQueue = run.catch((error) => {
+      this.logger.error('Manifest reservation lock failed', { error: error.message });
+    });
+    return run;
   }
 
   async save() {
@@ -106,26 +122,22 @@ export class ImageLibrary {
     return path.dirname(path.resolve(filePath)) !== path.resolve(this.directories.upload);
   }
 
-  async moveUploadFileToRoot(sourcePath, preferredName = path.basename(sourcePath)) {
+  async moveFileToError(sourcePath, preferredName = path.basename(sourcePath)) {
     if (!(await exists(sourcePath))) return null;
-    const uploadRoot = path.resolve(this.directories.upload);
-    const source = path.resolve(sourcePath);
-    const relative = path.relative(uploadRoot, source);
-    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-      throw new Error(`Upload path is outside UP: ${sourcePath}`);
-    }
+    await fs.mkdir(this.directories.error, { recursive: true });
 
+    const source = path.resolve(sourcePath);
     const safeName = path.basename(preferredName || path.basename(source));
-    if (path.dirname(source) === uploadRoot && path.basename(source) === safeName) return source;
+    const errorRoot = path.resolve(this.directories.error);
+    if (path.dirname(source) === errorRoot && path.basename(source) === safeName) return source;
 
     const extension = path.extname(safeName);
     const stem = path.basename(safeName, extension);
-    let destination = path.join(uploadRoot, safeName);
+    let destination = path.join(errorRoot, safeName);
     let suffix = 2;
     while (await exists(destination)) {
-      destination = path.join(uploadRoot, `${stem}__${suffix++}${extension}`);
+      destination = path.join(errorRoot, `${stem}__${suffix++}${extension}`);
     }
-    if (destination === source) return source;
     await fs.rename(source, destination);
     return destination;
   }
@@ -177,7 +189,7 @@ export class ImageLibrary {
         entries = await fs.readdir(directory, { withFileTypes: true });
       } catch (error) {
         if (error.code === 'ENOENT') continue;
-        console.warn(`Unable to inspect UP directory ${directory}: ${error.message}`);
+        this.logger.warn('Unable to inspect UP directory', { directory, error: error.message });
         continue;
       }
 
@@ -203,12 +215,12 @@ export class ImageLibrary {
       } catch (error) {
         // ENOTEMPTY is expected when a file arrives after the scan; never force-delete it.
         if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) {
-          console.warn(`Unable to remove empty UP directory ${directory}: ${error.message}`);
+          this.logger.warn('Unable to remove empty UP directory', { directory, error: error.message });
         }
       }
     }
 
-    if (removed) console.log(`UP directory cleanup completed: removed ${removed} empty directories after the final emptiness check.`);
+    if (removed) this.logger.info('UP directory cleanup completed', { removedDirectories: removed });
     return removed;
   }
 
@@ -222,7 +234,7 @@ export class ImageLibrary {
       this.uploadDirectoryCleanupTimer = null;
       const cleanup = this.queue
         .then(() => this.removeEmptyUploadDirectories())
-        .catch((error) => console.error(`UP directory cleanup failed: ${error.message}`));
+        .catch((error) => this.logger.error('UP directory cleanup failed', { error: error.message }));
       this.queue = cleanup;
     }, delay);
     this.uploadDirectoryCleanupTimer.unref?.();
@@ -231,7 +243,7 @@ export class ImageLibrary {
   async markUploadFile(sourcePath, reason) {
     if (!(await exists(sourcePath))) return null;
     if (isMarkedUploadFile(sourcePath)) {
-      return this.moveUploadFileToRoot(sourcePath, path.basename(sourcePath));
+      return this.moveFileToError(sourcePath, path.basename(sourcePath));
     }
 
     const extension = path.extname(sourcePath);
@@ -241,18 +253,21 @@ export class ImageLibrary {
       .replace(/^\.+|\.+$/g, '')
       .slice(0, 100) || 'upload';
     const base = `${originalStem}__REJECTED_${reason}`;
-    const destination = await this.moveUploadFileToRoot(sourcePath, `${base}${extension}`);
-    console.warn(`Retained upload in UP root with status REJECTED_${reason}: ${path.basename(destination)}`);
+    const destination = await this.moveFileToError(sourcePath, `${base}${extension}`);
+    this.logger.warn('Upload quarantined in images/error', { reason, file: path.basename(destination || sourcePath), source: sourcePath });
     return destination;
   }
 
   async init() {
+    await this.logger.init();
     await Promise.all([
       fs.mkdir(this.directories.upload, { recursive: true }),
+      fs.mkdir(this.directories.error, { recursive: true }),
       fs.mkdir(this.directories.pc, { recursive: true }),
       fs.mkdir(this.directories.pe, { recursive: true })
     ]);
-    this.manifest = await readManifest(this.directories.index, this.config.firstImageId);
+    this.logger.info('ImageDepot starting', { dataDir: this.config.dataDir, processingConcurrency: this.config.processingConcurrency });
+    this.manifest = await readManifest(this.directories.index, this.config.firstImageId, this.logger);
 
     this.initializing = true;
     this.watcher = chokidar.watch(this.directories.upload, {
@@ -271,7 +286,7 @@ export class ImageLibrary {
       if (this.initializing) this.startupAdded.add(filePath);
       else void this.enqueue(filePath);
     });
-    this.watcher.on('error', (error) => console.error('UP watcher error:', error));
+    this.watcher.on('error', (error) => this.logger.error('UP watcher error', { error: error.message }));
     await new Promise((resolve, reject) => {
       this.watcher.once('ready', resolve);
       this.watcher.once('error', reject);
@@ -285,9 +300,7 @@ export class ImageLibrary {
     this.startupAdded.clear();
     this.initialized = true;
     this.scheduleReconciliation();
-    console.log(
-      `Image library ready: ${this.manifest.images.length} images, next PC ID ${this.manifest.nextIds.PC}, next PE ID ${this.manifest.nextIds.PE}; reconciliation every ${this.config.reconciliationIntervalMs} ms.`
-    );
+    this.logger.info('Image library ready', { total: this.manifest.images.length, PC: this.manifest.images.filter((item) => item.type === 'PC').length, PE: this.manifest.images.filter((item) => item.type === 'PE').length, nextIds: this.manifest.nextIds, reconciliationIntervalMs: this.config.reconciliationIntervalMs });
   }
 
   async reconcileOutputFolders(options = {}) {
@@ -305,28 +318,19 @@ export class ImageLibrary {
         const filePath = path.join(folder, entry.name);
         const match = entry.name.match(ID_WEBP_PATTERN);
         if (!match) {
-          const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
-          await fs.rename(filePath, destination).catch((error) => {
-            console.warn(`Unable to move unmanaged file ${filePath} to UP: ${error.message}`);
-          });
+          await this.moveFileToError(filePath, uniqueUploadName(entry.name)).catch((error) => this.logger.warn('Unable to quarantine unmanaged file', { file: filePath, error: error.message }));
           continue;
         }
 
         const id = Number(match[1]);
         if (!Number.isSafeInteger(id) || id < this.manifest.firstImageId) {
-          const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
-          await fs.rename(filePath, destination).catch((error) => {
-            console.warn(`Out-of-range image could not be moved to UP (${filePath}): ${error.message}`);
-          });
+          await this.moveFileToError(filePath, uniqueUploadName(entry.name)).catch((error) => this.logger.warn('Unable to quarantine out-of-range image', { file: filePath, error: error.message }));
           continue;
         }
 
         const key = imageKey(type, id);
         if (found.has(key)) {
-          const destination = path.join(this.directories.upload, uniqueUploadName(entry.name));
-          await fs.rename(filePath, destination).catch((error) => {
-            console.error(`Duplicate image ID ${type}/${id} could not be moved to UP (${filePath}): ${error.message}`);
-          });
+          await this.moveFileToError(filePath, uniqueUploadName(entry.name)).catch((error) => this.logger.error('Unable to quarantine duplicate image ID', { key: `${type}/${id}`, file: filePath, error: error.message }));
           continue;
         }
 
@@ -357,7 +361,7 @@ export class ImageLibrary {
           }).metadata();
           if (metadata.format !== 'webp' || !metadata.width || !metadata.height) {
             if (old) found.set(key, old);
-            console.warn(`Ignored invalid or non-WebP managed file: ${filePath}`);
+            this.logger.warn('Ignored invalid or non-WebP managed file', { file: filePath });
             continue;
           }
 
@@ -380,7 +384,7 @@ export class ImageLibrary {
         } catch (error) {
           // Do not release an existing ID because of a transient read/permission error.
           if (old) found.set(key, old);
-          console.warn(`Unable to inspect managed image ${filePath}; existing index entry was preserved: ${error.message}`);
+          this.logger.warn('Unable to inspect managed image; existing index entry preserved', { file: filePath, error: error.message });
         }
       }
     }
@@ -421,23 +425,35 @@ export class ImageLibrary {
     this.reconciliationTimer.unref?.();
   }
 
+  async waitForUploadsIdle() {
+    while (this.activeWorkers > 0 || this.uploadQueue.length > 0) {
+      if (this.activeTasks.size) await Promise.allSettled([...this.activeTasks]);
+      else await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
   enqueueReconciliation() {
     if (this.closed) return Promise.resolve(null);
     if (this.reconciliationPromise) return this.reconciliationPromise;
 
     const run = this.queue.then(async () => {
       if (this.closed) return null;
-      console.log('Starting scheduled PC/PE reconciliation.');
-      const result = await this.reconcileOutputFolders();
-      console.log(
-        `Scheduled reconciliation completed: scanned ${result.scanned}, indexed ${result.indexed}, added ${result.added}, removed ${result.removed}, changed ${result.changed}, duration ${result.durationMs} ms.`
-      );
-      return result;
+      await this.waitForUploadsIdle();
+      this.uploadsPaused = true;
+      try {
+        this.logger.info('Starting scheduled PC/PE reconciliation.');
+        const result = await this.withReservationLock(() => this.reconcileOutputFolders());
+        this.logger.info('Scheduled reconciliation completed', result);
+        return result;
+      } finally {
+        this.uploadsPaused = false;
+        this.pumpUploadQueue();
+      }
     });
 
     this.reconciliationPromise = run
       .catch((error) => {
-        console.error(`Scheduled reconciliation failed: ${error.message}`);
+        this.logger.error('Scheduled reconciliation failed', { error: error.message });
         return null;
       })
       .finally(() => {
@@ -522,7 +538,7 @@ export class ImageLibrary {
       if (!Number.isSafeInteger(pending.id) || pending.id < this.manifest.firstImageId ||
           !['PC', 'PE'].includes(pending.type) || typeof pending.sourceName !== 'string' ||
           !resolveUploadRelativePath(this.directories.upload, pending.sourceName)) {
-        console.error('Ignoring malformed pending index entry.');
+        this.logger.error('Ignoring malformed pending index entry');
         malformedPending.add(pending);
         if (['PC', 'PE'].includes(pending.type) && Number.isSafeInteger(pending.id)) {
           staleKeys.add(imageKey(pending.type, pending.id));
@@ -539,12 +555,12 @@ export class ImageLibrary {
           if (await exists(sourcePath)) sourceFilesToRemove.push(sourcePath);
         } else {
           staleKeys.add(recordKey(pending));
-          console.warn(`Discarded stale pending image ${pending.type}/${pending.id}; source and output are missing.`);
+          this.logger.warn('Discarded stale pending image; source and output are missing', { type: pending.type, id: pending.id });
         }
       } catch (error) {
         failedKeys.add(recordKey(pending));
         if (await exists(sourcePath)) failedSources.push(sourcePath);
-        console.error(`Could not recover pending image ${pending.type}/${pending.id}: ${error.message}`);
+        this.logger.error('Could not recover pending image', { type: pending.type, id: pending.id, error: error.message });
       }
     }
 
@@ -565,7 +581,7 @@ export class ImageLibrary {
       for (const sourcePath of sourceFilesToRemove) await fs.unlink(sourcePath).catch(() => {});
       for (const sourcePath of failedSources) {
         await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((error) => {
-          console.error(`Unable to mark failed recovery input ${sourcePath}: ${error.message}`);
+          this.logger.error('Unable to quarantine failed recovery input', { source: sourcePath, error: error.message });
         });
       }
     }
@@ -573,76 +589,40 @@ export class ImageLibrary {
 
   async processExistingUploads() {
     const files = await this.collectUploadFiles();
-
-    const prepared = [];
-    const reservedRecords = [...this.manifest.images, ...this.manifest.pending];
-    const duplicateIndex = this.createDuplicateIndex(reservedRecords);
+    const candidates = [];
 
     for (const sourcePath of files) {
       if (isMarkedUploadFile(sourcePath)) {
-        if (this.isNestedUploadPath(sourcePath)) {
-          await this.moveUploadFileToRoot(sourcePath, path.basename(sourcePath)).catch((error) => {
-            console.warn(`Unable to move marked upload to UP root (${sourcePath}): ${error.message}`);
-          });
-        }
-        continue;
-      }
-
-      let pending;
-      try {
-        pending = await this.preparePending(sourcePath, reservedRecords, duplicateIndex);
-      } catch (error) {
-        console.error(`Unable to inspect upload ${sourcePath}; retaining it in UP: ${error.message}`);
-        await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
-          console.error(`Unable to mark upload ${sourcePath}: ${markError.message}`);
+        await this.moveFileToError(sourcePath, path.basename(sourcePath)).catch((error) => {
+          this.logger.error('Unable to migrate previously marked upload to error directory', { source: sourcePath, error: error.message });
         });
-        continue;
-      }
-      if (!pending) continue;
-      reservedRecords.push(pending);
-      this.addToDuplicateIndex(duplicateIndex, pending);
-      prepared.push({ pending, sourcePath });
-    }
-
-    if (prepared.length) {
-      this.manifest.pending.push(...prepared.map(({ pending }) => pending));
-      await this.save();
-
-      const completed = [];
-      const successfulSources = [];
-      const failed = [];
-      for (const { pending, sourcePath } of prepared) {
-        try {
-          completed.push(await this.createPendingOutput(pending, sourcePath));
-          successfulSources.push(sourcePath);
-        } catch (error) {
-          failed.push({ pending, sourcePath, error });
-          console.error(`Unable to process ${sourcePath}; it will remain in UP with an error marker: ${error.message}`);
-        }
-      }
-
-      const handledKeys = new Set([
-        ...completed.map(recordKey),
-        ...failed.map(({ pending }) => recordKey(pending))
-      ]);
-      if (completed.length) this.manifest.images.push(...completed);
-      this.manifest.pending = this.manifest.pending.filter((item) => !handledKeys.has(recordKey(item)));
-      await this.save();
-
-      for (const sourcePath of successfulSources) {
-        await fs.unlink(sourcePath).catch(() => {});
-      }
-      for (const { sourcePath } of failed) {
-        await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((error) => {
-          console.error(`Unable to mark failed upload ${sourcePath}: ${error.message}`);
-        });
+      } else {
+        candidates.push(sourcePath);
       }
     }
 
-    // One global, bottom-up emptiness pass after every file in this startup batch.
+    await this.processFilesWithConcurrency(candidates);
     await this.removeEmptyUploadDirectories();
   }
 
+  async processFilesWithConcurrency(files) {
+    let cursor = 0;
+    const concurrency = Math.max(1, Math.min(32, this.config.processingConcurrency || 2));
+    const worker = async () => {
+      this.activeWorkers += 1;
+      try {
+        while (cursor < files.length) {
+          const current = files[cursor++];
+          await this.processUpload(current).catch((error) => {
+            this.logger.error('Upload worker failed', { file: current, error: error.message });
+          });
+        }
+      } finally {
+        this.activeWorkers -= 1;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, () => worker()));
+  }
   async markDuplicate(sourcePath, match) {
     const extension = path.extname(sourcePath);
     const originalStem = path.basename(sourcePath, extension)
@@ -650,21 +630,19 @@ export class ImageLibrary {
       .slice(0, 100) || 'image';
     const marker = match.kind === 'DUPLICATE' ? 'DUPLICATE_OF' : 'SIMILAR_TO';
     const base = `${originalStem}__${marker}_${match.image.type}_${match.image.id}`;
-    const destination = await this.moveUploadFileToRoot(sourcePath, `${base}${extension}`);
+    const destination = await this.moveFileToError(sourcePath, `${base}${extension}`);
 
-    if (match.kind === 'DUPLICATE') {
-      console.log(`Marked exact duplicate in UP root: ${path.basename(destination)}; matches ${match.image.type}/${match.image.id}.`);
-    } else {
-      console.log(`Marked similar image in UP root: ${path.basename(destination)}; matches ${match.image.type}/${match.image.id}, pHash distance ${match.distance}.`);
-    }
+    this.logger.info(match.kind === 'DUPLICATE' ? 'Exact duplicate quarantined' : 'Visual similar image quarantined', {
+      file: path.basename(destination || sourcePath),
+      matchedImage: `${match.image.type}/${match.image.id}`,
+      pHashDistance: match.distance,
+      pixelMetrics: match.pixelMetrics || null,
+      duplicateReason: match.duplicateReason || null
+    });
     return destination;
   }
 
-  async preparePending(
-    sourcePath,
-    reservedRecords = [...this.manifest.images, ...this.manifest.pending],
-    duplicateIndex = this.createDuplicateIndex(reservedRecords)
-  ) {
+  async inspectUpload(sourcePath) {
     if (!(await exists(sourcePath)) || isMarkedUploadFile(sourcePath)) return null;
     const stat = await fs.stat(sourcePath);
     if (!stat.isFile()) return null;
@@ -697,8 +675,7 @@ export class ImageLibrary {
       return null;
     }
 
-    // Metadata alone only reads the image header. Decode a small raster to catch
-    // files renamed to .jpg/.png that have a valid-looking header but corrupt data.
+    // Decode a small raster to catch corrupt files with plausible headers.
     try {
       await sharp(sourcePath, {
         animated: true,
@@ -712,97 +689,175 @@ export class ImageLibrary {
       return null;
     }
 
-    const sourceSha256 = await fileHash(sourcePath);
-    const exactMatch = this.findDuplicate(sourceSha256, null, duplicateIndex);
+    let sourceSha256;
+    let pHash;
+    try {
+      sourceSha256 = await fileHash(sourcePath);
+      pHash = await computePerceptualHash(sourcePath, this.config.maxImagePixels);
+    } catch (error) {
+      this.logger.warn('Unable to hash image; quarantining input', { file: sourcePath, error: error.message });
+      await this.markUploadFile(sourcePath, 'NOT_IMAGE');
+      return null;
+    }
+
+    const dimensions = orientedSize(metadata);
+    return {
+      sourceSha256,
+      pHash,
+      width: dimensions.width,
+      height: dimensions.height
+    };
+  }
+
+  async preparePending(sourcePath, inspection, reservedRecords, duplicateIndex) {
+    if (!inspection || !(await exists(sourcePath))) return null;
+
+    const exactMatch = this.findDuplicate(inspection.sourceSha256, null, duplicateIndex);
     if (exactMatch) {
       await this.markDuplicate(sourcePath, exactMatch);
       return null;
     }
 
-    let pHash;
-    try {
-      pHash = await computePerceptualHash(sourcePath, this.config.maxImagePixels);
-    } catch {
-      await this.markUploadFile(sourcePath, 'NOT_IMAGE');
-      return null;
-    }
-    const similarMatch = this.findDuplicate(sourceSha256, pHash, duplicateIndex);
+    const similarMatch = this.findDuplicate(inspection.sourceSha256, inspection.pHash, duplicateIndex);
     if (similarMatch) {
-      await this.markDuplicate(sourcePath, similarMatch);
+      let match = similarMatch;
+      if (this.config.duplicatePixelCompare !== false) {
+        const existingPath = path.join(this.directories.root, similarMatch.image.file || imageRelativePath(similarMatch.image.type, similarMatch.image.id));
+        try {
+          if (await exists(existingPath)) {
+            const pixelMetrics = await comparePixelImages(sourcePath, existingPath, {
+              maxImagePixels: this.config.maxImagePixels,
+              chunkRows: this.config.duplicatePixelCompareChunkRows
+            });
+            if (isReencodedDuplicate(pixelMetrics, {
+              maxMae: this.config.duplicatePixelMaeMax,
+              minPsnrDb: this.config.duplicatePixelPsnrMinDb
+            })) {
+              match = {
+                ...similarMatch,
+                kind: 'DUPLICATE',
+                pixelMetrics,
+                duplicateReason: pixelMetrics.pixelIdentical ? 'PIXELS_IDENTICAL' : 'REENCODED_PIXEL_MATCH'
+              };
+            } else {
+              match = { ...similarMatch, pixelMetrics };
+            }
+          }
+        } catch (error) {
+          this.logger.warn('Pixel-level duplicate comparison failed; preserving pHash similarity classification', {
+            source: sourcePath,
+            matchedImage: `${similarMatch.image.type}/${similarMatch.image.id}`,
+            error: error.message
+          });
+        }
+      }
+      await this.markDuplicate(sourcePath, match);
       return null;
     }
 
-    const dimensions = orientedSize(metadata);
-    const type = classifyImage(dimensions.width, dimensions.height, this.config.pcMinAspectRatio);
+    const type = classifyImage(inspection.width, inspection.height, this.config.pcMinAspectRatio);
     const id = findFirstMissingId(reservedRecords, type, this.manifest.firstImageId);
     return {
       id,
       type,
       file: imageRelativePath(type, id),
       sourceName: path.relative(this.directories.upload, sourcePath).split(path.sep).join('/'),
-      sourceSha256,
-      pHash,
-      width: dimensions.width,
-      height: dimensions.height,
+      sourceSha256: inspection.sourceSha256,
+      pHash: inspection.pHash,
+      width: inspection.width,
+      height: inspection.height,
       startedAt: new Date().toISOString()
     };
   }
 
   enqueue(filePath) {
-    const marked = isMarkedUploadFile(filePath);
-    const nested = this.isNestedUploadPath(filePath);
-    if (this.closed || (marked && !nested) || this.queued.has(filePath)) return this.queue;
+    if (this.closed || this.queued.has(filePath)) return Promise.resolve();
     this.queued.add(filePath);
-    this.queue = this.queue
-      .then(async () => {
-        if (marked) {
-          await this.moveUploadFileToRoot(filePath, path.basename(filePath));
-        } else {
-          await this.processUpload(filePath);
-        }
-      })
-      .catch((error) => console.error(`UP processing queue error: ${error.message}`))
-      .finally(() => {
-        this.queued.delete(filePath);
-        if (nested) this.scheduleUploadDirectoryCleanup();
-      });
-    return this.queue;
+    let resolveTask;
+    const result = new Promise((resolve) => { resolveTask = resolve; });
+    this.uploadQueue.push({ filePath, resolve: resolveTask });
+    this.pumpUploadQueue();
+    return result;
+  }
+
+  pumpUploadQueue() {
+    const concurrency = Math.max(1, Math.min(32, this.config.processingConcurrency || 2));
+    while (!this.uploadsPaused && this.activeWorkers < concurrency && this.uploadQueue.length) {
+      const item = this.uploadQueue.shift();
+      this.activeWorkers += 1;
+      const task = this.processUpload(item.filePath)
+        .catch((error) => this.logger.error('UP processing task failed', { file: item.filePath, error: error.message }))
+        .finally(() => {
+          this.activeWorkers -= 1;
+          this.queued.delete(item.filePath);
+          this.activeTasks.delete(task);
+          item.resolve();
+          if (this.isNestedUploadPath(item.filePath)) this.scheduleUploadDirectoryCleanup();
+          this.pumpUploadQueue();
+        });
+      this.activeTasks.add(task);
+    }
   }
 
   async processUpload(sourcePath) {
-    const records = [...this.manifest.images, ...this.manifest.pending];
-    const duplicateIndex = this.createDuplicateIndex(records);
+    if (isMarkedUploadFile(sourcePath)) {
+      await this.moveFileToError(sourcePath, path.basename(sourcePath));
+      return;
+    }
+
+    let inspection;
+    try {
+      inspection = await this.inspectUpload(sourcePath);
+    } catch (error) {
+      this.logger.error('Unable to inspect upload; quarantining input', { file: sourcePath, error: error.message });
+      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
+        this.logger.error('Unable to quarantine failed upload', { file: sourcePath, error: markError.message });
+      });
+      return;
+    }
+    if (!inspection) return;
+
     let pending;
     try {
-      pending = await this.preparePending(sourcePath, records, duplicateIndex);
+      pending = await this.withReservationLock(async () => {
+        const records = [...this.manifest.images, ...this.manifest.pending];
+        const duplicateIndex = this.createDuplicateIndex(records);
+        const prepared = await this.preparePending(sourcePath, inspection, records, duplicateIndex);
+        if (!prepared) return null;
+        this.manifest.pending.push(prepared);
+        await this.save();
+        this.logger.debug('Image processing slot reserved', { file: sourcePath, image: `${prepared.type}/${prepared.id}` });
+        return prepared;
+      });
     } catch (error) {
-      console.error(`Unable to inspect upload ${sourcePath}; retaining it in UP: ${error.message}`);
+      this.logger.error('Unable to reserve upload; quarantining input', { file: sourcePath, error: error.message });
       await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
-        console.error(`Unable to mark upload ${sourcePath}: ${markError.message}`);
+        this.logger.error('Unable to quarantine failed upload', { file: sourcePath, error: markError.message });
       });
       return;
     }
     if (!pending) return;
-    this.manifest.pending.push(pending);
-    await this.save();
 
     try {
       const record = await this.createPendingOutput(pending, sourcePath);
-      this.manifest.images.push(record);
-      this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
-      await this.save();
-      if (await exists(sourcePath)) await fs.unlink(sourcePath);
-      console.log(`Imported ${path.basename(sourcePath)} -> ${pending.file}`);
-    } catch (error) {
-      this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
-      await this.save();
-      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
-        console.error(`Unable to mark failed upload ${sourcePath}: ${markError.message}`);
+      await this.withReservationLock(async () => {
+        this.manifest.images.push(record);
+        this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
+        await this.save();
       });
-      console.error(`Unable to process ${sourcePath}; the input remains in UP: ${error.message}`);
+      if (await exists(sourcePath)) await fs.unlink(sourcePath);
+      this.logger.info('Image imported', { source: path.basename(sourcePath), image: pending.file, type: pending.type, id: pending.id });
+    } catch (error) {
+      await this.withReservationLock(async () => {
+        this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
+        await this.save();
+      });
+      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
+        this.logger.error('Unable to quarantine failed upload', { file: sourcePath, error: markError.message });
+      });
+      this.logger.error('Image conversion or commit failed', { file: sourcePath, image: pending.file, error: error.message });
     }
   }
-
   async createPendingOutput(pending, sourcePath) {
     const targetPath = path.join(this.directories.root, imageRelativePath(pending.type, pending.id));
     const temporaryPath = `${targetPath}.${process.pid}.${crypto.randomBytes(5).toString('hex')}.tmp`;
@@ -850,8 +905,10 @@ export class ImageLibrary {
   }
 
   async removeMissingImage(type, id) {
-    this.manifest.images = this.manifest.images.filter((image) => recordKey(image) !== imageKey(type, id));
-    await this.save();
+    return this.withReservationLock(async () => {
+      this.manifest.images = this.manifest.images.filter((image) => recordKey(image) !== imageKey(type, id));
+      await this.save();
+    });
   }
 
   pickRandom(type) {
@@ -868,6 +925,7 @@ export class ImageLibrary {
       PC: pc,
       PE: pe,
       pending: this.manifest.pending.length,
+      processing: { concurrency: this.config.processingConcurrency || 2, activeWorkers: this.activeWorkers, queuedFiles: this.uploadQueue.length },
       nextIds: { ...this.manifest.nextIds },
       reconciliation: {
         intervalMs: this.config.reconciliationIntervalMs,
@@ -881,6 +939,7 @@ export class ImageLibrary {
 
   async close() {
     this.closed = true;
+    this.uploadsPaused = false;
     if (this.reconciliationTimer) {
       clearTimeout(this.reconciliationTimer);
       this.reconciliationTimer = null;
@@ -893,10 +952,20 @@ export class ImageLibrary {
       await this.watcher.close();
       this.watcher = null;
     }
+    // Let an in-flight reconciliation finish before resuming queued uploads.
     await this.queue.catch(() => {});
+    this.uploadsPaused = false;
+    while (this.activeTasks.size || this.uploadQueue.length) {
+      if (this.uploadQueue.length) this.pumpUploadQueue();
+      if (this.activeTasks.size) await Promise.allSettled([...this.activeTasks]);
+      else if (this.uploadQueue.length) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await this.reservationQueue.catch(() => {});
     await this.removeEmptyUploadDirectories().catch((error) => {
-      console.warn(`Final UP directory cleanup failed: ${error.message}`);
+      this.logger.warn('Final UP directory cleanup failed', { error: error.message });
     });
     this.initialized = false;
+    this.logger.info('ImageDepot stopped');
+    await this.logger.close();
   }
 }

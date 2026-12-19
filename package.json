@@ -1,6 +1,6 @@
 {
   "name": "image-depot",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": false,
   "description": "A lightweight filesystem-backed image resource management and delivery service.",
   "type": "module",
@@ -10,8 +10,9 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "check": "node --check src/config.js && node --check src/index.js && node --check src/library.js && node --check src/server.js && node --check src/manifest.js && node --check src/classifier.js && node --check src/id.js && node --check src/phash.js",
-    "test": "node --test"
+    "check": "node --check src/config.js && node --check src/index.js && node --check src/library.js && node --check src/server.js && node --check src/manifest.js && node --check src/classifier.js && node --check src/id.js && node --check src/phash.js && node --check src/logger.js && node --check src/pixel-compare.js",
+    "test": "node --test",
+    "build:linux:x64": "sh scripts/build-linux-x64.sh"
   },
   "dependencies": {
     "chokidar": "6.0.1",
