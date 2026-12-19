@@ -44,7 +44,7 @@ export async function writeManifestAtomic(indexPath, manifest) {
   await fs.rename(temporaryPath, indexPath);
 }
 
-export async function readManifest(indexPath, firstImageId = 1001) {
+export async function readManifest(indexPath, firstImageId = 1001, logger = null) {
   try {
     const raw = await fs.readFile(indexPath, 'utf8');
     const value = JSON.parse(raw);
@@ -65,7 +65,8 @@ export async function readManifest(indexPath, firstImageId = 1001) {
     if (error.code === 'ENOENT') return createEmptyManifest(firstImageId);
     const backupPath = `${indexPath}.invalid-${Date.now()}`;
     await fs.rename(indexPath, backupPath).catch(() => {});
-    console.error(`Index file was invalid and has been preserved at ${backupPath}:`, error.message);
+    if (logger?.error) logger.error('Index file was invalid and was preserved', { backupPath, error: error.message });
+    else console.error(`Index file was invalid and has been preserved at ${backupPath}:`, error.message);
     return createEmptyManifest(firstImageId);
   }
 }
