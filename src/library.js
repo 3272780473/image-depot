@@ -925,6 +925,7 @@ export class ImageLibrary {
       PC: pc,
       PE: pe,
       pending: this.manifest.pending.length,
+      processing: { concurrency: this.config.processingConcurrency || 2, activeWorkers: this.activeWorkers, queuedFiles: this.uploadQueue.length },
       nextIds: { ...this.manifest.nextIds },
       reconciliation: {
         intervalMs: this.config.reconciliationIntervalMs,
