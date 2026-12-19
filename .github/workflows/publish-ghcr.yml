@@ -23,6 +23,8 @@ jobs:
       - run: npm run check
       - name: Build Linux x86_64 portable runtime bundle
         run: docker run --rm --user 0:0 -v "${{ github.workspace }}:/workspace" -w /workspace node:24-bookworm-slim sh scripts/build-linux-x64.sh
+      - name: Build Docker image for runtime smoke test
+        run: docker build --build-arg NODE_IMAGE=node:24-bookworm-slim -t image-depot:test .
       - name: Smoke-test Docker runtime
         run: |
           docker run --rm -d --name image-depot-docker-smoke -p 39172:3000 --tmpfs /data:rw,size=100m,uid=1000,gid=1000 -e LOG_LEVEL=off image-depot:test
