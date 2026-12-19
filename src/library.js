@@ -498,6 +498,12 @@ export class ImageLibrary {
         });
         this.logger.info('Scheduled reconciliation completed', result);
         return result;
+      } catch (error) {
+        this.integrityBlocked = true;
+        this.initialized = false;
+        this.uploadsPaused = true;
+        this.logger.error('Scheduled reconciliation failed; service is held unready until restart/recovery', { error: error.message });
+        return null;
       } finally {
         if (!this.integrityBlocked) {
           this.uploadsPaused = false;
