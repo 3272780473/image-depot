@@ -1,5 +1,7 @@
 # Build the exact portable x86_64 runtime bundle used outside Docker.
-FROM node:24-bookworm-slim AS bundle
+ARG NODE_IMAGE=node:24-bookworm-slim
+
+FROM ${NODE_IMAGE} AS bundle
 WORKDIR /opt/image-depot
 RUN mkdir -p /opt/image-depot/bin /opt/image-depot/app
 WORKDIR /opt/image-depot/app
@@ -12,7 +14,7 @@ RUN cp "$(command -v node)" /opt/image-depot/bin/node \
     && mkdir -p /opt/image-depot/data/images/UP /opt/image-depot/data/images/PC \
        /opt/image-depot/data/images/PE /opt/image-depot/data/images/error /opt/image-depot/data/logs
 
-FROM node:24-bookworm-slim AS runtime
+FROM ${NODE_IMAGE} AS runtime
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
