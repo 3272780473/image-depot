@@ -23,6 +23,35 @@ jobs:
       - run: npm run check
       - name: Build Linux x86_64 portable runtime bundle
         run: docker run --rm --user 0:0 -v "${{ github.workspace }}:/workspace" -w /workspace node:24-bookworm-slim sh scripts/build-linux-x64.sh
+      - name: Smoke-test Docker runtime
+        run: |
+          docker run --rm -d --name image-depot-docker-smoke -p 39172:3000 --tmpfs /data:rw,size=100m,uid=1000,gid=1000 -e LOG_LEVEL=off image-depot:test
+          trap 'docker stop image-depot-docker-smoke >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:39172/healthz > /tmp/image-depot-docker-health.json; then
+              break
+            fi
+            sleep 1
+          done
+          grep -q '"status":"ok"' /tmp/image-depot-docker-health.json
+      - name: Smoke-test portable x86_64 runtime
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/image-depot-portable-data"
+          DATA_DIR="$RUNNER_TEMP/image-depot-portable-data" HOST=127.0.0.1 PORT=39173 LOG_LEVEL=off dist/image-depot-linux-x86_64/image-depot > "$RUNNER_TEMP/image-depot-portable.log" 2>&1 &
+          PID=$!
+          trap 'kill "$PID" >/dev/null 2>&1 || true; wait "$PID" >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:39173/healthz > "$RUNNER_TEMP/image-depot-portable-health.json"; then
+              break
+            fi
+            if ! kill -0 "$PID" 2>/dev/null; then
+              cat "$RUNNER_TEMP/image-depot-portable.log"
+              exit 1
+            fi
+            sleep 1
+          done
+          grep -q '"status":"ok"' "$RUNNER_TEMP/image-depot-portable-health.json"
       - uses: actions/upload-artifact@v4
         with:
           name: image-depot-linux-x86_64
