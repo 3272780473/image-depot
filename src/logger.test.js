@@ -17,7 +17,7 @@ test('writes timestamped daily log entries and respects the configured threshold
     const day = new Date();
     const key = [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-');
     const content = await fs.readFile(path.join(directory, key + '.log'), 'utf8');
-    assert.match(content, /\\[WARN\\] visible warning/);
+    assert.match(content, /\[WARN\] visible warning/);
     assert.doesNotMatch(content, /hidden info|hidden debug/);
     await logger.close();
   } finally {
