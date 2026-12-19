@@ -426,9 +426,10 @@ test('moves nested duplicate and invalid files to error, then removes only empty
     await library.init();
 
     const errorEntries = await fs.readdir(fixture.directories.error);
+    const uploadEntries = await fs.readdir(fixture.directories.upload);
     assert.equal(errorEntries.filter((name) => name.startsWith('duplicate__DUPLICATE_OF_PC_1001')).length, 2);
     assert.equal(errorEntries.filter((name) => name.startsWith('bad__REJECTED_NOT_IMAGE')).length, 2);
-    assert.equal(rootEntries.includes('keep-non-empty'), true);
+    assert.equal(uploadEntries.includes('keep-non-empty'), true);
     assert.equal(await fs.stat(path.join(fixture.directories.upload, 'keep-non-empty', '.keep')).then(() => true), true);
     assert.equal(await fs.stat(path.join(fixture.directories.upload, 'batch-a')).then(() => true).catch(() => false), false);
     assert.equal(await fs.stat(path.join(fixture.directories.upload, 'batch-b')).then(() => true).catch(() => false), false);
