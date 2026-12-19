@@ -939,6 +939,7 @@ export class ImageLibrary {
 
   async close() {
     this.closed = true;
+    this.uploadsPaused = false;
     if (this.reconciliationTimer) {
       clearTimeout(this.reconciliationTimer);
       this.reconciliationTimer = null;
