@@ -15,12 +15,12 @@ const positiveFloat = (value, fallback) => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
-const nonNegativeFloat = (value, fallback) => {
+export const nonNegativeFloat = (value, fallback) => {
   const parsed = Number.parseFloat(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 };
 
-const booleanValue = (value, fallback = true) => {
+export const booleanValue = (value, fallback = true) => {
   if (value === undefined || value === null || String(value).trim() === '') return fallback;
   const normalized = String(value).trim().toLowerCase();
   if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
@@ -28,12 +28,12 @@ const booleanValue = (value, fallback = true) => {
   return fallback;
 };
 
-const logLevelValue = (value, fallback = 'info') => {
+export const logLevelValue = (value, fallback = 'info') => {
   const normalized = String(value ?? '').trim().toLowerCase();
   return ['info', 'debug', 'warn', 'trace', 'off'].includes(normalized) ? normalized : fallback;
 };
 
-const boundedInt = (value, fallback, min, max) => {
+export const boundedInt = (value, fallback, min, max) => {
   const parsed = Number.parseInt(value, 10);
   return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
 };
