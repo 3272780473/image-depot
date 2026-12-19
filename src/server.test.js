@@ -58,7 +58,7 @@ test('random endpoint returns category-qualified identity for overlapping numeri
   const library = {
     initialized: true,
     getStats: () => ({ total: 2, PC: 1, PE: 1, pending: 0, nextIds: { PC: 1002, PE: 1002 } }),
-    pickRandom: (type) => ({ id: 1001, type, file: `${type}/1001.webp`, size: type === 'PC' ? pc.length : pe.length }),
+    pickRandom: (type) => ({ id: 1001, type, imageUid: `stable-${type.toLowerCase()}-uid`, file: `${type}/1001.webp`, size: type === 'PC' ? pc.length : pe.length }),
     removeMissingImage: async () => {}
   };
   const server = createHttpServer(library, { directories: { root } });
@@ -71,6 +71,7 @@ test('random endpoint returns category-qualified identity for overlapping numeri
       assert.equal(response.headers.get('x-image-id'), '1001');
       assert.equal(response.headers.get('x-image-type'), type);
       assert.equal(response.headers.get('x-image-key'), `${type}:1001`);
+      assert.equal(response.headers.get('x-image-uid'), `stable-${type.toLowerCase()}-uid`);
       assert.match(response.headers.get('content-disposition'), new RegExp(`${type}-1001\\.webp`));
       assert.deepEqual(Buffer.from(await response.arrayBuffer()), type === 'PC' ? pc : pe);
     }

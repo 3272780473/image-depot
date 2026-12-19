@@ -8,9 +8,10 @@ import { config, directories } from './config.js';
 import { classifyImage } from './classifier.js';
 import { findFirstMissingId, imageKey } from './id.js';
 import { computePerceptualHash, perceptualHashDistance } from './phash.js';
-import { createEmptyManifest, readManifest, writeManifestAtomic } from './manifest.js';
+import { createEmptyManifest } from './manifest.js';
 import { DailyLogger } from './logger.js';
 import { comparePixelImages, isReencodedDuplicate } from './pixel-compare.js';
+import { MySqlIndexStore } from './mysql-store.js';
 
 const SUPPORTED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp', 'gif', 'avif', 'tiff']);
 const ID_WEBP_PATTERN = /^(\d+)\.webp$/i;
@@ -31,6 +32,17 @@ async function exists(filePath) {
   } catch {
     return false;
   }
+}
+
+function resolveManagedRelativePath(root, relativePath, type) {
+  if (typeof relativePath !== 'string' || !relativePath || path.isAbsolute(relativePath)) return null;
+  const normalized = relativePath.replace(/\\/g, '/');
+  const parts = normalized.split('/');
+  if (parts.length !== 2 || parts[0] !== type || parts.some((part) => !part || part === '.' || part === '..')) return null;
+  const resolved = path.resolve(root, ...parts);
+  const relative = path.relative(path.resolve(root), resolved);
+  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null;
+  return resolved;
 }
 
 function isMarkedUploadFile(filePath) {
@@ -86,6 +98,7 @@ export class ImageLibrary {
     this.initializing = false;
     this.initialized = false;
     this.closed = false;
+    this.integrityBlocked = false;
     this.reconciliationTimer = null;
     this.reconciliationPromise = null;
     this.lastReconciliationAt = null;
@@ -93,6 +106,13 @@ export class ImageLibrary {
     this.reconciliationCount = 0;
     this.uploadDirectoryCleanupTimer = null;
     this.logger = options.logger || new DailyLogger({ directory: this.directories.logs || path.join(this.config.dataDir || './data', 'logs'), level: this.config.logLevel || 'info', retentionDays: this.config.logRetentionDays ?? 30 });
+    this.store = options.store || new MySqlIndexStore(this.config);
+    this.outputWatcher = null;
+    this.outputRepairTimers = new Map();
+    this.internalFsEvents = new Set();
+    this.duplicateIndex = null;
+    this.imagesByType = { PC: [], PE: [] };
+    this.usedIds = { PC: new Set(), PE: new Set() };
     this.reservationQueue = Promise.resolve();
     this.uploadQueue = [];
     this.activeWorkers = 0;
@@ -109,13 +129,17 @@ export class ImageLibrary {
   }
 
   async save() {
+    for (const record of [...this.manifest.images, ...this.manifest.pending]) {
+      record.imageUid ||= record.uid || crypto.randomUUID();
+      record.uid = record.imageUid;
+    }
     const records = [...this.manifest.images, ...this.manifest.pending];
     this.manifest.nextIds = {
       PC: findFirstMissingId(records, 'PC', this.manifest.firstImageId),
       PE: findFirstMissingId(records, 'PE', this.manifest.firstImageId)
     };
     this.manifest.updatedAt = new Date().toISOString();
-    await writeManifestAtomic(this.directories.index, this.manifest);
+    await this.store.syncManifest(this.manifest);
   }
 
   isNestedUploadPath(filePath) {
@@ -267,7 +291,9 @@ export class ImageLibrary {
       fs.mkdir(this.directories.pe, { recursive: true })
     ]);
     this.logger.info('ImageDepot starting', { dataDir: this.config.dataDir, processingConcurrency: this.config.processingConcurrency });
-    this.manifest = await readManifest(this.directories.index, this.config.firstImageId, this.logger);
+    await this.store.init(this.directories.index, this.config.firstImageId);
+    this.manifest = await this.store.loadManifest(this.config.firstImageId);
+    await this.recoverRepairJobs();
 
     this.initializing = true;
     this.watcher = chokidar.watch(this.directories.upload, {
@@ -287,13 +313,32 @@ export class ImageLibrary {
       else void this.enqueue(filePath);
     });
     this.watcher.on('error', (error) => this.logger.error('UP watcher error', { error: error.message }));
-    await new Promise((resolve, reject) => {
-      this.watcher.once('ready', resolve);
-      this.watcher.once('error', reject);
+
+    this.outputWatcher = chokidar.watch([this.directories.pc, this.directories.pe], {
+      ignoreInitial: true,
+      persistent: true,
+      followSymlinks: false,
+      awaitWriteFinish: false,
+      ignored: (candidate) => path.basename(candidate).startsWith('.')
     });
+    this.outputWatcher.on('unlink', (filePath) => this.handleManagedImageUnlink(filePath));
+    this.outputWatcher.on('error', (error) => this.logger.error('Managed image watcher error', { error: error.message }));
+
+    await Promise.all([
+      new Promise((resolve, reject) => {
+        this.watcher.once('ready', resolve);
+        this.watcher.once('error', reject);
+      }),
+      new Promise((resolve, reject) => {
+        this.outputWatcher.once('ready', resolve);
+        this.outputWatcher.once('error', reject);
+      })
+    ]);
 
     await this.recoverPending();
     await this.reconcileOutputFolders({ forceSave: true });
+    await this.compactMissingNumbers();
+    this.refreshRuntimeIndexes();
     await this.processExistingUploads();
     this.initializing = false;
     for (const filePath of this.startupAdded) void this.enqueue(filePath);
@@ -368,6 +413,7 @@ export class ImageLibrary {
           const outputSha256 = await fileHash(filePath);
           const pHash = await computePerceptualHash(filePath, this.config.maxImagePixels);
           found.set(key, {
+            imageUid: old?.imageUid || old?.uid || crypto.randomUUID(),
             id,
             type,
             file: imageRelativePath(type, id),
@@ -398,6 +444,7 @@ export class ImageLibrary {
         a.type.localeCompare(b.type) || a.id - b.id
       ));
       await this.save();
+      this.refreshRuntimeIndexes();
     }
 
     const result = {
@@ -438,30 +485,299 @@ export class ImageLibrary {
 
     const run = this.queue.then(async () => {
       if (this.closed) return null;
-      await this.waitForUploadsIdle();
       this.uploadsPaused = true;
       try {
+        await this.waitForUploadsIdle();
+        if (this.closed) return null;
         this.logger.info('Starting scheduled PC/PE reconciliation.');
-        const result = await this.withReservationLock(() => this.reconcileOutputFolders());
+        const result = await this.withReservationLock(async () => {
+          const summary = await this.reconcileOutputFolders();
+          const repairs = await this.compactMissingNumbers();
+          this.refreshRuntimeIndexes();
+          return { ...summary, repairs };
+        });
         this.logger.info('Scheduled reconciliation completed', result);
         return result;
+      } catch (error) {
+        this.integrityBlocked = true;
+        this.initialized = false;
+        this.uploadsPaused = true;
+        this.logger.error('Scheduled reconciliation failed; service is held unready until restart/recovery', { error: error.message });
+        return null;
       } finally {
-        this.uploadsPaused = false;
-        this.pumpUploadQueue();
+        if (!this.integrityBlocked) {
+          this.uploadsPaused = false;
+          this.pumpUploadQueue();
+        }
       }
     });
 
     this.reconciliationPromise = run
       .catch((error) => {
-        this.logger.error('Scheduled reconciliation failed', { error: error.message });
+        this.integrityBlocked = true;
+        this.initialized = false;
+        this.uploadsPaused = true;
+        this.logger.error('Scheduled reconciliation failed; service is held unready until restart/recovery', { error: error.message });
         return null;
       })
       .finally(() => {
         this.reconciliationPromise = null;
-        this.scheduleReconciliation();
+        if (!this.integrityBlocked) this.scheduleReconciliation();
       });
     this.queue = this.reconciliationPromise;
     return this.reconciliationPromise;
+  }
+
+  refreshRuntimeIndexes() {
+    const records = [...this.manifest.images, ...this.manifest.pending];
+    this.imagesByType = {
+      PC: this.manifest.images.filter((image) => image.type === 'PC'),
+      PE: this.manifest.images.filter((image) => image.type === 'PE')
+    };
+    this.usedIds = {
+      PC: new Set(records.filter((image) => image.type === 'PC').map((image) => Number(image.id))),
+      PE: new Set(records.filter((image) => image.type === 'PE').map((image) => Number(image.id)))
+    };
+    this.manifest.nextIds = {
+      PC: findFirstMissingId(records, 'PC', this.manifest.firstImageId),
+      PE: findFirstMissingId(records, 'PE', this.manifest.firstImageId)
+    };
+    this.duplicateIndex = this.createDuplicateIndex(records);
+  }
+
+  reserveNextId(type) {
+    const used = this.usedIds[type];
+    if (!used) throw new Error('Unsupported image category: ' + type);
+    let candidate = Number(this.manifest.nextIds?.[type]) || this.manifest.firstImageId;
+    while (used.has(candidate)) candidate += 1;
+    used.add(candidate);
+    let next = candidate + 1;
+    while (used.has(next)) next += 1;
+    this.manifest.nextIds[type] = next;
+    return candidate;
+  }
+
+  releaseReservedId(type, id) {
+    const used = this.usedIds[type];
+    if (!used) return;
+    used.delete(Number(id));
+    const current = Number(this.manifest.nextIds?.[type]) || this.manifest.firstImageId;
+    let next = Math.min(current, Number(id));
+    while (used.has(next)) next += 1;
+    this.manifest.nextIds[type] = next;
+  }
+
+  removeFromDuplicateIndex(record) {
+    if (!this.duplicateIndex || !record) return;
+    const targetKey = recordKey(record);
+    for (const [hash, image] of this.duplicateIndex.exact) {
+      if (recordKey(image) === targetKey) this.duplicateIndex.exact.delete(hash);
+    }
+    this.duplicateIndex.perceptual = this.duplicateIndex.perceptual.filter((image) => recordKey(image) !== targetKey);
+    for (const band of this.duplicateIndex.bands) {
+      for (const [value, bucket] of band) {
+        const remaining = bucket.filter((image) => recordKey(image) !== targetKey);
+        if (remaining.length) band.set(value, remaining);
+        else band.delete(value);
+      }
+    }
+  }
+
+  async recoverRepairJobs() {
+    const jobs = await this.store.getOpenRepairJobs();
+    const unresolved = [];
+    for (const job of jobs) {
+      const source = resolveManagedRelativePath(this.directories.root, job.sourcePath, job.type);
+      const temporary = resolveManagedRelativePath(this.directories.root, job.temporaryPath, job.type);
+      const target = resolveManagedRelativePath(this.directories.root, job.targetPath, job.type);
+      if (!source || !temporary || !target) {
+        await this.store.updateRepairJobState(job.id, 'blocked', 'Repair journal contains an unsafe or invalid relative path.');
+        this.logger.error('Image repair recovery rejected an unsafe journal path', { jobId: job.id, type: job.type });
+        unresolved.push(job.id);
+        continue;
+      }
+      const sourceExists = await exists(source);
+      const temporaryExists = await exists(temporary);
+      const targetExists = await exists(target);
+      try {
+        if (targetExists && !sourceExists && !temporaryExists) {
+          await this.store.commitRepairJob(job);
+          this.logger.warn('Recovered completed filesystem move from repair journal', { jobId: job.id, target: job.targetPath });
+          continue;
+        }
+        if (temporaryExists && !sourceExists && !targetExists) {
+          await fs.rename(temporary, target);
+          await this.store.updateRepairJobState(job.id, 'moved');
+          await this.store.commitRepairJob(job);
+          this.logger.warn('Completed staged image repair after restart', { jobId: job.id, target: job.targetPath });
+          continue;
+        }
+        if (sourceExists && !temporaryExists && !targetExists) {
+          await fs.rename(source, temporary);
+          await this.store.updateRepairJobState(job.id, 'staged');
+          await fs.rename(temporary, target);
+          await this.store.updateRepairJobState(job.id, 'moved');
+          await this.store.commitRepairJob(job);
+          this.logger.warn('Resumed interrupted image repair after restart', { jobId: job.id, target: job.targetPath });
+          continue;
+        }
+        const message = 'Repair paths are ambiguous; no file was overwritten or deleted.';
+        await this.store.updateRepairJobState(job.id, 'blocked', message);
+        this.logger.error('Image repair recovery requires manual review', { jobId: job.id, sourceExists, temporaryExists, targetExists });
+        unresolved.push(job.id);
+      } catch (error) {
+        await this.store.updateRepairJobState(job.id, 'blocked', error.message).catch(() => {});
+        this.logger.error('Image repair recovery failed; journal retained', { jobId: job.id, error: error.message });
+        unresolved.push(job.id);
+      }
+    }
+    if (unresolved.length) {
+      throw new Error('Image repair recovery is blocked by unresolved repair_jobs: ' + unresolved.join(', '));
+    }
+    this.manifest = await this.store.loadManifest(this.config.firstImageId);
+  }
+
+  excludeMissingImageFromRuntime(type, id) {
+    const record = this.manifest.images.find((image) => image.type === type && image.id === Number(id));
+    if (!record) return;
+    this.imagesByType[type] = this.imagesByType[type].filter((image) => image.id !== Number(id));
+    this.removeFromDuplicateIndex(record);
+  }
+
+  handleManagedImageUnlink(filePath) {
+    const resolved = path.resolve(filePath);
+    if (this.internalFsEvents.has(resolved) || this.closed) return;
+    const type = resolved.startsWith(path.resolve(this.directories.pc) + path.sep) ? 'PC'
+      : resolved.startsWith(path.resolve(this.directories.pe) + path.sep) ? 'PE' : null;
+    const match = path.basename(resolved).match(ID_WEBP_PATTERN);
+    if (!type || !match) return;
+    this.excludeMissingImageFromRuntime(type, Number(match[1]));
+    const oldTimer = this.outputRepairTimers.get(type);
+    if (oldTimer) clearTimeout(oldTimer);
+    const timer = setTimeout(() => {
+      this.outputRepairTimers.delete(type);
+      void this.reconcileManagedImages(type, 'filesystem-unlink');
+    }, this.config.imageDeleteConfirmMs);
+    timer.unref?.();
+    this.outputRepairTimers.set(type, timer);
+  }
+
+  async reconcileManagedImages(type, trigger) {
+    if (this.closed) return;
+    this.uploadsPaused = true;
+    try {
+      await this.waitForUploadsIdle();
+      if (this.closed) return;
+      await this.withReservationLock(async () => {
+        const repairs = await this.compactType(type);
+        this.refreshRuntimeIndexes();
+        this.logger.info('Managed image deletion reconciliation completed', { type, trigger, ...repairs });
+      });
+    } catch (error) {
+      this.integrityBlocked = true;
+      this.initialized = false;
+      this.uploadsPaused = true;
+      this.logger.error('Managed image integrity is blocked; service is held unready until restart/recovery', { type, trigger, error: error.message });
+    } finally {
+      if (!this.integrityBlocked && !this.closed) {
+        this.uploadsPaused = false;
+        this.pumpUploadQueue();
+      }
+    }
+  }
+
+  async compactMissingNumbers() {
+    const result = {};
+    for (const type of ['PC', 'PE']) result[type] = await this.compactType(type);
+    return result;
+  }
+
+  async compactType(type) {
+    const folder = type === 'PC' ? this.directories.pc : this.directories.pe;
+    const entries = await fs.readdir(folder, { withFileTypes: true });
+    const ids = new Set(entries
+      .filter((entry) => entry.isFile())
+      .map((entry) => entry.name.match(ID_WEBP_PATTERN))
+      .filter(Boolean)
+      .map((match) => Number(match[1]))
+      .filter((id) => Number.isSafeInteger(id) && id >= this.manifest.firstImageId));
+    const missingRecords = this.manifest.images.filter((image) => image.type === type && !ids.has(image.id));
+    for (const missing of missingRecords) {
+      await this.store.deleteImage(type, missing.id);
+      this.logger.warn('Removed missing image record after directory entry confirmation', { type, id: missing.id, imageUid: missing.imageUid });
+    }
+    if (missingRecords.length) {
+      const missingIds = new Set(missingRecords.map((image) => image.id));
+      this.manifest.images = this.manifest.images.filter((image) => !(image.type === type && missingIds.has(image.id)));
+    }
+    let moved = 0;
+    for (;;) {
+      const sorted = [...ids].sort((a, b) => a - b);
+      if (!sorted.length) break;
+      let gap = this.manifest.firstImageId;
+      for (const id of sorted) {
+        if (id === gap) gap += 1;
+        else if (id > gap) break;
+      }
+      const tailId = sorted[sorted.length - 1];
+      if (gap >= tailId) break;
+      const record = this.manifest.images.find((image) => image.type === type && image.id === tailId);
+      if (!record) {
+        this.logger.error('Cannot compact image numbering because the tail file has no database record', { type, tailId, gap });
+        break;
+      }
+      const source = path.join(folder, tailId + '.webp');
+      const target = path.join(folder, gap + '.webp');
+      if (await exists(target)) {
+        this.logger.error('Cannot compact image numbering because the target path already exists', { type, gap, tailId });
+        break;
+      }
+      const temporary = path.join(folder, '.repair-' + crypto.randomUUID() + '.tmp');
+      const relative = (value) => path.relative(this.directories.root, value).split(path.sep).join('/');
+      const jobData = {
+        type,
+        missingId: gap,
+        sourceId: tailId,
+        imageUid: record.imageUid || record.uid,
+        sourcePath: relative(source),
+        temporaryPath: relative(temporary),
+        targetPath: relative(target)
+      };
+      const jobId = await this.store.createRepairJob(jobData);
+      const job = { id: jobId, ...jobData };
+      try {
+        this.internalFsEvents.add(path.resolve(source));
+        await fs.rename(source, temporary);
+        await this.store.updateRepairJobState(jobId, 'staged');
+        await fs.rename(temporary, target);
+        await this.store.updateRepairJobState(jobId, 'moved');
+        await this.store.commitRepairJob(job);
+      } catch (error) {
+        await this.store.updateRepairJobState(jobId, 'blocked', error.message).catch(() => {});
+        this.logger.error('Image number compaction interrupted; repair journal retained', { jobId, type, gap, tailId, error: error.message });
+        throw new Error('Image number compaction is blocked; repair job ' + jobId + ' requires recovery.', { cause: error });
+      } finally {
+        const sourceKey = path.resolve(source);
+        const timer = setTimeout(() => this.internalFsEvents.delete(sourceKey), 10000);
+        timer.unref?.();
+      }
+      this.manifest.images = this.manifest.images.filter((image) => !(image.type === type && image.id === gap) && image.imageUid !== record.imageUid);
+      record.id = gap;
+      record.file = type + '/' + gap + '.webp';
+      this.manifest.images.push(record);
+      ids.delete(tailId);
+      ids.add(gap);
+      moved += 1;
+      this.logger.info('Image number compacted from tail', { type, fromId: tailId, toId: gap, imageUid: record.imageUid });
+    }
+    if (moved || missingRecords.length) {
+      this.manifest.images.sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id);
+      this.manifest.nextIds = {
+        PC: findFirstMissingId([...this.manifest.images, ...this.manifest.pending], 'PC', this.manifest.firstImageId),
+        PE: findFirstMissingId([...this.manifest.images, ...this.manifest.pending], 'PE', this.manifest.firstImageId)
+      };
+    }
+    return { moved };
   }
 
   createDuplicateIndex(records) {
@@ -709,7 +1025,7 @@ export class ImageLibrary {
     };
   }
 
-  async preparePending(sourcePath, inspection, reservedRecords, duplicateIndex) {
+  async preparePending(sourcePath, inspection, duplicateIndex) {
     if (!inspection || !(await exists(sourcePath))) return null;
 
     const exactMatch = this.findDuplicate(inspection.sourceSha256, null, duplicateIndex);
@@ -756,12 +1072,13 @@ export class ImageLibrary {
     }
 
     const type = classifyImage(inspection.width, inspection.height, this.config.pcMinAspectRatio);
-    const id = findFirstMissingId(reservedRecords, type, this.manifest.firstImageId);
+    const id = this.reserveNextId(type);
     return {
       id,
       type,
       file: imageRelativePath(type, id),
       sourceName: path.relative(this.directories.upload, sourcePath).split(path.sep).join('/'),
+      imageUid: crypto.randomUUID(),
       sourceSha256: inspection.sourceSha256,
       pHash: inspection.pHash,
       width: inspection.width,
@@ -820,12 +1137,18 @@ export class ImageLibrary {
     let pending;
     try {
       pending = await this.withReservationLock(async () => {
-        const records = [...this.manifest.images, ...this.manifest.pending];
-        const duplicateIndex = this.createDuplicateIndex(records);
-        const prepared = await this.preparePending(sourcePath, inspection, records, duplicateIndex);
+        const duplicateIndex = this.duplicateIndex || this.createDuplicateIndex([...this.manifest.images, ...this.manifest.pending]);
+        const prepared = await this.preparePending(sourcePath, inspection, duplicateIndex);
         if (!prepared) return null;
         this.manifest.pending.push(prepared);
-        await this.save();
+        try {
+          await this.store.insertPending(prepared);
+        } catch (error) {
+          this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(prepared));
+          this.releaseReservedId(prepared.type, prepared.id);
+          throw error;
+        }
+        this.addToDuplicateIndex(this.duplicateIndex, prepared);
         this.logger.debug('Image processing slot reserved', { file: sourcePath, image: `${prepared.type}/${prepared.id}` });
         return prepared;
       });
@@ -841,16 +1164,21 @@ export class ImageLibrary {
     try {
       const record = await this.createPendingOutput(pending, sourcePath);
       await this.withReservationLock(async () => {
+        await this.store.commitUpload(record, pending);
         this.manifest.images.push(record);
         this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
-        await this.save();
+        this.removeFromDuplicateIndex(pending);
+        this.addToDuplicateIndex(this.duplicateIndex, record);
+        this.imagesByType[record.type].push(record);
       });
       if (await exists(sourcePath)) await fs.unlink(sourcePath);
       this.logger.info('Image imported', { source: path.basename(sourcePath), image: pending.file, type: pending.type, id: pending.id });
     } catch (error) {
       await this.withReservationLock(async () => {
+        await this.store.removePending(pending);
         this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
-        await this.save();
+        this.removeFromDuplicateIndex(pending);
+        this.releaseReservedId(pending.type, pending.id);
       });
       await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
         this.logger.error('Unable to quarantine failed upload', { file: sourcePath, error: markError.message });
@@ -889,6 +1217,7 @@ export class ImageLibrary {
     const outputSha256 = await fileHash(targetPath);
     const pHash = pending.pHash || await computePerceptualHash(targetPath, this.config.maxImagePixels);
     return {
+      imageUid: pending.imageUid || pending.uid || crypto.randomUUID(),
       id: pending.id,
       type: pending.type,
       file: imageRelativePath(pending.type, pending.id),
@@ -905,21 +1234,33 @@ export class ImageLibrary {
   }
 
   async removeMissingImage(type, id) {
-    return this.withReservationLock(async () => {
-      this.manifest.images = this.manifest.images.filter((image) => recordKey(image) !== imageKey(type, id));
-      await this.save();
-    });
+    return this.handleMissingImage(type, id);
+  }
+
+  async handleMissingImage(type, id) {
+    const record = this.manifest.images.find((image) => image.type === type && image.id === Number(id));
+    if (!record) return;
+    this.excludeMissingImageFromRuntime(type, id);
+    this.logger.warn('Random API found a missing managed image; scheduling number compaction', { type, id });
+    const oldTimer = this.outputRepairTimers.get(type);
+    if (oldTimer) clearTimeout(oldTimer);
+    const timer = setTimeout(() => {
+      this.outputRepairTimers.delete(type);
+      void this.reconcileManagedImages(type, 'api-missing-image');
+    }, this.config.imageDeleteConfirmMs);
+    timer.unref?.();
+    this.outputRepairTimers.set(type, timer);
   }
 
   pickRandom(type) {
-    const candidates = this.manifest.images.filter((image) => image.type === type);
-    if (!candidates.length) return null;
+    const candidates = this.imagesByType[type];
+    if (!candidates || !candidates.length) return null;
     return candidates[crypto.randomInt(0, candidates.length)];
   }
 
   getStats() {
-    const pc = this.manifest.images.filter((image) => image.type === 'PC').length;
-    const pe = this.manifest.images.filter((image) => image.type === 'PE').length;
+    const pc = this.imagesByType.PC.length;
+    const pe = this.imagesByType.PE.length;
     return {
       total: pc + pe,
       PC: pc,
@@ -939,7 +1280,7 @@ export class ImageLibrary {
 
   async close() {
     this.closed = true;
-    this.uploadsPaused = false;
+    this.uploadsPaused = this.integrityBlocked;
     if (this.reconciliationTimer) {
       clearTimeout(this.reconciliationTimer);
       this.reconciliationTimer = null;
@@ -948,15 +1289,21 @@ export class ImageLibrary {
       clearTimeout(this.uploadDirectoryCleanupTimer);
       this.uploadDirectoryCleanupTimer = null;
     }
+    for (const timer of this.outputRepairTimers.values()) clearTimeout(timer);
+    this.outputRepairTimers.clear();
     if (this.watcher) {
       await this.watcher.close();
       this.watcher = null;
     }
+    if (this.outputWatcher) {
+      await this.outputWatcher.close();
+      this.outputWatcher = null;
+    }
     // Let an in-flight reconciliation finish before resuming queued uploads.
     await this.queue.catch(() => {});
     this.uploadsPaused = false;
-    while (this.activeTasks.size || this.uploadQueue.length) {
-      if (this.uploadQueue.length) this.pumpUploadQueue();
+    while (this.activeTasks.size || (!this.integrityBlocked && this.uploadQueue.length)) {
+      if (!this.integrityBlocked && this.uploadQueue.length) this.pumpUploadQueue();
       if (this.activeTasks.size) await Promise.allSettled([...this.activeTasks]);
       else if (this.uploadQueue.length) await new Promise((resolve) => setTimeout(resolve, 10));
     }
@@ -967,5 +1314,6 @@ export class ImageLibrary {
     this.initialized = false;
     this.logger.info('ImageDepot stopped');
     await this.logger.close();
+    await this.store.close();
   }
 }

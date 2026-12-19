@@ -1,182 +1,181 @@
 # ImageDepot
 
-ImageDepot 是一个轻量的图片资源管理与自动处理系统。它以文件系统和原子更新的 JSON 索引为核心，支持图片自动导入、PC/PE 分类、独立编号、WebP 转换、三级重复检测、错误隔离、分级日志、并发处理和随机图片 HTTP API。
+**ImageDepot 2.0.0 LTS** 是面向长期运行的图片接收、去重、WebP 处理和随机图片 API 服务。图片文件保存在普通目录中，MySQL 8 负责正式索引、上传事务、永久图片身份、编号维护和修复任务。
 
-[English README](README_EN.md) · [API 文档](docs/API.md) · [部署与维护](docs/OPERATIONS.md) · [更新日志](CHANGELOG.md)
+- [English documentation](README_EN.md)
+- [API reference](docs/API.md)
+- [Operations guide](docs/OPERATIONS.md)
+- [1.4.0 → 2.0.0 migration guide](docs/MIGRATION-2.0.0.md)
+- [LTS policy](docs/LTS.md)
+- [Changelog](CHANGELOG.md)
 
-## 主要特性
+## 2.0.0 LTS
 
-- 不依赖 MySQL、SQLite 或 Redis；图片文件由目录管理，索引存储在 `index.json`。
-- UP 支持递归扫描和热监听，默认最大 30 层目录。
-- 图片按方向分为 PC 和 PE，两类编号独立，使用各自最小缺号。
-- SHA-256、64 位 DCT pHash、像素级 RGB 三层去重。
-- 无效、损坏、不支持、超限、重复、相似和转换失败文件统一隔离到 `images/error/`；UP 只保留新上传和待处理文件。
-- 按天生成独立日志文件，支持日志级别与保留天数。
-- 可配置并发处理数量，默认同时处理 2 张图片。
-- 支持 Linux x86_64 便携运行包，也提供基于同一运行程序构建的 Docker 镜像。
+第一个长期支持版本，支持期至 **2027-12-19**。LTS 期间优先提供关键缺陷修复、安全修复、数据完整性修复和兼容性维护；新功能可能进入后续功能版本。
+
+2.0.0 将 MySQL 作为唯一运行时权威索引。JSON 不再参与每次图片入库更新，保留为 1.4.0 迁移输入和可选导出格式。
+
+## 功能
+
+- PC、PE 独立编号；编号从 FIRST_IMAGE_ID 起始。
+- UP 递归扫描与文件监控；只把新上传和待处理文件放在 UP。
+- JPEG、PNG、WebP、GIF、AVIF、TIFF 内容校验；有效 WebP 原字节保留，其他支持的输入转换为 WebP。
+- SHA-256、64-bit DCT pHash、同尺寸分块 RGB 像素级重复检测。
+- 无效、重复、相似、超限和处理失败的原始输入隔离至 images/error/，不会自动删除。
+- MySQL 事务管理正式图片、pending 上传、稳定 image_uid 和修复任务。
+- 监听 PC/PE 删除事件，确认后以本类别末尾图片补齐缺号；定期扫描作为文件监控兜底。
+- 逐步编号压缩和崩溃恢复；图片只重命名，不重新编码。
+- 每日独立日志、日志等级和保留天数。
+- 可配置 1–32 图片处理并发。
+- Docker 与 Linux x86_64/glibc 便携运行包使用同一应用代码和生产依赖。
 
 ## 数据目录
 
-```text
+~~~text
 data/
-├── index.json
+├── index.json             # 1.4.0 迁移来源；迁移后不再作为运行时权威索引
+├── index-export.json      # 可选 JSON 导出，由 export:index 生成
 ├── logs/
 │   └── YYYY-MM-DD.log
 └── images/
-    ├── UP/       # 新上传及等待处理的文件
-    ├── PC/       # 已入库的横图/方图 WebP
-    ├── PE/       # 已入库的竖图 WebP
-    └── error/    # 重复、相似、无效、超限、转换失败等文件
-```
+    ├── UP/                # 新上传及等待处理的文件
+    ├── PC/                # 已登记的 PC WebP 图片
+    ├── PE/                # 已登记的 PE WebP 图片
+    └── error/             # 重复、相似、无效、超限及失败文件
+~~~
 
-PC 和 PE 使用独立编号，因此 `PC/1001.webp` 和 `PE/1001.webp` 可以同时存在。错误文件会保留原始字节并追加状态标记，不会自动删除，也不会进入图库索引。
+图片本体始终保存在文件系统。MySQL 不存储图片二进制内容，只存储元数据、哈希、编号和处理/修复状态。error/ 中的文件不会进入图库索引，也不会自动清理。
 
-## 图片处理流程
+## MySQL
 
-1. 文件进入 `images/UP/` 后，等待文件大小稳定。
-2. 验证实际图片内容、格式、文件大小和可解码性；不信任文件扩展名。
-3. 计算输入文件 SHA-256 和 64 位 DCT pHash。
-4. 先按 SHA-256 检查完全相同的文件。
-5. 未命中时按 pHash 汉明距离筛选候选；候选同尺寸时，进一步使用分块 RGB 解码像素比较，计算像素 SHA-256、MAE、RMSE、最大通道差异、不同像素比例和 PSNR。
-6. 精确重复或达到重新编码重复阈值的文件移入 `images/error/` 并标记 `DUPLICATE_OF`；未达到像素重复阈值但 pHash 相似的文件标记 `SIMILAR_TO`。原图均保留，不会自动删除。
-7. 其余有效图片按方向分类，分配本分类最小缺号，并统一转成 WebP。有效 WebP 输入按原始字节保存。
-8. 输出文件和索引成功提交后，才从 UP 删除源文件。
+需要 MySQL 8.0 或更高版本；建议使用 MySQL 8.4 LTS。为 ImageDepot 创建独立数据库和独立账号，不要复用其他应用的业务账号。
 
-### 重复检测
+示例（按实际安全策略设置密码和主机限制）：
 
-| 层级 | 方法 | 说明 |
-|---|---|---|
-| 1 | SHA-256 | 文件字节完全相同时直接识别 |
-| 2 | pHash | 64 位 DCT 感知哈希，按汉明距离筛选视觉近似候选 |
-| 3 | RGB 像素比较 | 同尺寸候选按分块方式解码比较，识别不同 WebP 编码/压缩版本 |
+~~~sql
+CREATE DATABASE image_depot
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_0900_ai_ci;
 
-像素级比较默认阈值为 MAE ≤ 3 且 PSNR ≥ 35 dB；像素完全一致时直接视为重复。尺寸不同或未达到阈值的候选不会被判定为重新编码重复，而是保留为相似候选。阈值可通过 `.env` 调整。它不是 AI 语义识别；明显裁剪、复杂旋转或内容编辑可能漏检。任何重复候选都只移动到 error，不会自动删除。
+CREATE USER 'image_depot'@'%' IDENTIFIED BY 'REPLACE_WITH_A_LONG_RANDOM_PASSWORD';
 
-像素比较使用有界行块读取，不同时把两张完整解码图像载入内存。较高的处理并发仍会提高总内存占用，请按 NAS 资源调整。
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX
+  ON image_depot.* TO 'image_depot'@'%';
 
-## 错误隔离
+FLUSH PRIVILEGES;
+~~~
 
-以下文件移入 `data/images/error/`，原始文件内容保留：
+ImageDepot 自动建立以下表：
 
-| 标记 | 原因 |
+| 表 | 用途 |
 |---|---|
-| `DUPLICATE_OF` | SHA-256 或像素级判定为重复 |
-| `SIMILAR_TO` | pHash 命中但未达到像素重复阈值 |
-| `REJECTED_NOT_IMAGE` | 非图片、图片损坏或无法解码 |
-| `REJECTED_UNSUPPORTED_FORMAT` | 格式可识别但不支持 |
-| `REJECTED_TOO_LARGE` | 超过单文件大小限制 |
-| `REJECTED_EMPTY` | 空文件 |
-| `REJECTED_PROCESSING_ERROR` | 转换、写出或提交过程失败 |
+| images | 正式图片记录、稳定 UID、编号、文件路径、尺寸和哈希 |
+| pending | 已预留编号、尚未完成提交的上传任务 |
+| repair_jobs | 删除补位/文件重命名的持久化恢复日志 |
+| schema_migrations | 数据库结构与 JSON 导入版本 |
 
-升级到 1.4.0 时，启动扫描会把 1.3.0 留在 UP 根目录中、带有旧状态标记的文件迁移到 error。error 不会被 UP watcher 监听；修复后请手动取出文件、移除标记，再重新放入 UP。
+**每个可写数据目录/数据库只能运行一个 ImageDepot 实例。** 不要让多个容器或便携进程同时写同一图库。
 
-## 并发与索引安全
+## 上传与重复检测
 
-`PROCESS_CONCURRENCY` 控制同时处理的图片数量，范围 1–32，默认 2。文件读取、哈希和图像转换可以并行执行；编号预留、pending 记录、索引提交和定期目录校验由互斥队列保护，避免并发任务分配相同编号或覆盖索引。定期校验会等待当前上传任务完成后再执行。
+把新文件放入 data/images/UP/。服务等待文件写入稳定，读取实际文件内容识别格式，不信任扩展名。处理顺序：
 
-## 日志
+1. 检查空文件、大小、支持格式和实际解码。
+2. SHA-256 判断字节级完全重复。
+3. 64-bit DCT pHash（默认汉明距离阈值 5）筛选视觉候选。
+4. pHash 候选尺寸一致时，按有界行块比较 sRGB RGB 像素，计算像素 SHA-256、MAE、RMSE、最大通道差异、不同像素比例和 PSNR。
+5. 像素完全一致，或同时满足 MAE 与 PSNR 阈值，归类为重复；未达到阈值但 pHash 命中则归类为相似。
+6. 重复/相似原始输入移入 error/。其余图片分类为 PC/PE、预留编号、转换/保存、提交 MySQL 事务。只有输出和数据库提交成功后才从 UP 移除源文件。
 
-日志存放在 `data/logs/YYYY-MM-DD.log`，每个自然日单独一个文件。每行包括 ISO 时间戳、级别、动作和结构化详情。
+默认重新编码重复阈值为 MAE <= 3 且 PSNR >= 35 dB。阈值可在 .env 调整。尺寸不同的候选不会强制缩放后比较。像素比较不是语义 AI，可能漏掉裁剪、旋转、加水印或编辑过的图片。
 
-- `LOG_LEVEL=trace`：记录最详细的请求和处理活动。
-- `LOG_LEVEL=debug`：记录调试、普通信息、警告和错误。
-- `LOG_LEVEL=info`：默认级别。
-- `LOG_LEVEL=warn`：只记录警告和错误。
-- `LOG_LEVEL=off`：关闭文件日志。
-- `LOG_RETENTION_DAYS=30`：保留最近 30 天的日志；设为 0 表示关闭自动清理。
+## 删除发现与末尾补位
 
-日志不会按天合并，清理只针对符合 `YYYY-MM-DD.log` 格式的日志文件，不会删除其他文件。
+PC 和 PE 目录均由文件监控器监听。检测到编号 WebP 删除后，服务等待 IMAGE_DELETE_CONFIRM_MS 再确认，随后：
+
+1. 重新核对该类别磁盘文件与 MySQL 记录。
+2. 找到从 FIRST_IMAGE_ID 开始的最小缺号。
+3. 从同类别的最大有效编号取图片，移至最小缺号。
+4. MySQL 事务更新该图片编号和文件路径，并完成修复任务。
+5. 重复执行，直到编号连续或没有可用于补位的尾部图片。
+
+例如删除 PC/1200.webp，当前末尾为 PC/10000.webp，服务将 PC/10000.webp 移到 PC/1200.webp，末尾缩短为 9999。图片字节、SHA-256、pHash 和永久 image_uid 不变。PE 不会使用 PC 图片补位，反之亦然。
+
+文件重命名和 MySQL 事务并非同一个原子操作，因此每次补位都会先写入 repair_jobs。服务被重启或断电时，启动恢复器会检查原路径、临时路径和目标路径，继续可判定的任务；路径状态存在歧义时会将任务标记为 blocked 并保留文件，不会覆盖或删除文件。若修复任务无法安全恢复，服务会保持未就绪状态（/healthz 和随机图片接口返回 503），需要检查日志和 repair_jobs 后再恢复。程序还会持有 MySQL 数据库级命名锁，阻止第二个 ImageDepot 写进程同时运行。
+
+文件事件是快速检测渠道；RECONCILIATION_INTERVAL_MS 的周期完整性扫描是兜底。默认 10 分钟。短暂权限或 I/O 错误不会被当作删除；随机 API 仅在确认 ENOENT 时触发修复。编号是可压缩的图库位置，不是永久身份。
+
+## 稳定身份和 API
+
+原有接口保持兼容：
+
+~~~text
+GET /api/random?type=PC
+GET /api/random?type=PE
+GET /api/random?type=auto
+GET /api/stats
+GET /healthz
+~~~
+
+图片响应继续包含 X-Image-ID、X-Image-Type 和 X-Image-Key，并新增 X-Image-UID。编号补位可能改变 X-Image-ID 和 X-Image-Key；需要长期识别同一张图片的调用方应保存 X-Image-UID。
 
 ## 配置
 
-复制 `.env.example` 为 `.env`。每个主配置项目前都有分组注释，子项使用行尾注释。常用配置：
+复制 .env.example 为 .env，填入 MySQL 连接信息。至少需要配置：
 
-| 变量 | 默认值 | 说明 |
-|---|---:|---|
-| `HOST` | `0.0.0.0` | HTTP 监听地址 |
-| `PORT` | `3000` | HTTP 监听端口 |
-| `DATA_DIR` | `./data` | 数据根目录 |
-| `FIRST_IMAGE_ID` | `1001` | PC、PE 各自的起始编号 |
-| `WEBP_QUALITY` | `85` | 非 WebP 输入转换质量 |
-| `MAX_INPUT_BYTES` | `52428800` | 单张输入最大 50 MiB |
-| `MAX_IMAGE_PIXELS` | `60000000` | Sharp 像素数限制，0 关闭该项限制 |
-| `PROCESS_CONCURRENCY` | `2` | 同时处理图片数，范围 1–32 |
-| `UP_RECURSION_DEPTH` | `30` | UP 最大子目录层数；0 仅根目录 |
-| `UP_DIRECTORY_CLEANUP_DELAY_MS` | `10000` | 嵌套文件处理完成后清理空目录的等待时间 |
-| `DUPLICATE_PHASH_MAX_DISTANCE` | `5` | pHash 汉明距离阈值；0 关闭 pHash |
-| `DUPLICATE_PIXEL_COMPARE` | `true` | 是否对 pHash 候选进行像素比较 |
-| `DUPLICATE_PIXEL_MAE_MAX` | `3` | 重新编码重复图最大 MAE |
-| `DUPLICATE_PIXEL_PSNR_MIN_DB` | `35` | 重新编码重复图最低 PSNR |
-| `DUPLICATE_PIXEL_COMPARE_CHUNK_ROWS` | `128` | 每次像素比较读取的行数 |
-| `LOG_LEVEL` | `info` | `info/debug/warn/trace/off` |
-| `LOG_RETENTION_DAYS` | `30` | 日志保留天数；0 不自动删除 |
-| `RECONCILIATION_INTERVAL_MS` | `1800000` | PC/PE 完整性校验间隔；0 关闭定时校验 |
-| `WATCH_BACKEND` | `auto` | 文件监控后端；可设为 `polling` |
-| `WATCH_POLLING_INTERVAL` | `500` | polling 扫描间隔 |
-| `WATCH_STABILITY_MS` | `1500` | 文件写入稳定等待时间 |
-| `CORS_ORIGIN` | `*` | CORS 允许来源 |
+- MYSQL_HOST、MYSQL_DATABASE、MYSQL_USER、MYSQL_PASSWORD
+- PROCESS_CONCURRENCY（范围 1–32；默认 2）
+- IMAGE_DELETE_CONFIRM_MS（删除事件确认延迟）
+- RECONCILIATION_INTERVAL_MS（默认 600000 ms，0 关闭周期扫描）
+- LOG_LEVEL（info、debug、warn、trace、off）
+- LOG_RETENTION_DAYS（默认 30；0 关闭自动清理）
 
-设置 `MAX_IMAGE_PIXELS=0` 只关闭 Sharp 的像素数量限制，并不代表内存和 CPU 无限；保留 `MAX_INPUT_BYTES` 文件大小限制，并根据图片尺寸调整并发数。
+Docker 内的 DATA_DIR 固定为 /data。MySQL 地址应填写容器实际能访问的 NAS/数据库主机地址；不要在容器环境中把 NAS 数据库误填为 127.0.0.1。
 
-## Docker 部署
+## Docker
 
-```bash
-git clone https://github.com/3272780473/image-depot.git
-cd image-depot
+~~~bash
 mkdir -p data/images/{UP,PC,PE,error} data/logs
 cp .env.example .env
-docker compose up -d --build
-```
+# 编辑 .env，填入 MySQL 地址、数据库、专用账号和强密码
+docker compose -f docker-compose.ghcr.yml up -d
+docker compose -f docker-compose.ghcr.yml logs -f image-depot
+~~~
 
-查看日志：
-
-```bash
-docker compose logs -f image-depot
-```
-
-GHCR 镜像：`ghcr.io/3272780473/image-depot`。正式环境建议固定使用发布版本或 SHA tag，而不是依赖可变的 `latest`。
+GHCR：ghcr.io/3272780473/image-depot。生产环境请固定发布标签或 Digest，不要依赖可变的 latest。
 
 ## Linux x86_64 便携运行包
 
-该发行包包含 x86_64 Linux Node.js ELF 运行时、ImageDepot JavaScript、Sharp 原生依赖和启动脚本。宿主机无需单独安装 Node.js。它是可直接运行的便携运行目录，不是将 Sharp 原生依赖静态链接进单一 ImageDepot ELF 文件。
+运行包包含 Linux x86_64 Node.js ELF 运行时、应用文件、Sharp 原生依赖和启动脚本，不要求宿主机另装 Node.js。它是便携运行目录，不是将 Sharp 原生依赖静态链接进单一 ELF 文件。运行环境目标为 Linux x86_64 / glibc。
 
-从源码构建（需要 Linux x86_64、Node.js 24、npm、tar）：
-
-```bash
+~~~bash
 npm ci
 npm run build:linux:x64
-```
+~~~
 
-生成文件：
+解压生成的 dist/image-depot-linux-x86_64-v2.0.0.tar.gz，编辑包内 .env.example 的副本为 .env，配置 MySQL 后运行 ./image-depot。
 
-```text
-dist/image-depot-linux-x86_64-v1.4.0.tar.gz
-```
+## 从 1.4.0 升级
 
-解压后复制 `.env.example` 为 `.env`，调整 `DATA_DIR`，然后运行：
+2.0.0 首次启动时，如果目标 MySQL 数据库为空且尚无迁移标记，会在一个事务内导入 data/index.json 中的图片和 pending 记录。原始 index.json 不会被覆盖或删除。导入完成后，服务会检查 PC/PE 实际文件并校准数据库。
 
-```bash
-tar -xzf image-depot-linux-x86_64-v1.4.0.tar.gz
-cd image-depot-linux-x86_64
-cp .env.example .env
-./image-depot
-```
+请遵循迁移指南 docs/MIGRATION-2.0.0.md，不要在 1.4.0 与 2.0.0 两个版本同时运行或共享可写数据目录。
 
-运行包目标为 Linux x86_64 / glibc。Docker 镜像与便携运行包使用相同 Node.js 和生产依赖布局。
+## 维护
 
-## HTTP API
+导出当前数据库索引为 JSON（不覆盖原始 index.json）：
 
-- `GET /api/random?type=PC`
-- `GET /api/random?type=PE`
-- `GET /api/random?type=auto`
-- `GET /api/stats`
-- `GET /healthz`
+~~~bash
+# 在源码目录
+npm run export:index
+node scripts/export-index.js /path/to/index-export.json
 
-随机图片 API 返回 WebP 原始字节，并使用 no-store 响应头。响应包含 `X-Image-ID`、`X-Image-Type` 和 `X-Image-Key`。详情见 [API 文档](docs/API.md)。
+# Docker 容器
+ docker exec image-depot node /opt/image-depot/app/scripts/export-index.js /data/index-export.json
 
-## 注意事项
+# Linux x86_64 便携包（在解压目录执行）
+set -a; . ./.env; set +a
+./bin/node ./app/scripts/export-index.js ./data/index-export.json
+~~~
 
-- `index.json` 和图片目录必须位于持久化存储。
-- 同一个 `DATA_DIR` 只允许一个 ImageDepot 实例写入；不支持多个副本共享同一数据目录。
-- 无效和重复文件会长期保留在 error，用户确认后再手动清理。
-- 高像素图片与较高并发会增加内存峰值，建议先从默认并发 2 开始，根据 NAS 实测调整。
+每日日志位于 data/logs/YYYY-MM-DD.log。错误隔离文件需要人工审核后才可清理。数据库应定期备份，图片目录应继续使用你的文件系统备份策略。

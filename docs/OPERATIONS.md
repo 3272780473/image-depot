@@ -1,120 +1,159 @@
 # Operations Guide
 
+## Requirements and single-writer rule
+
+- MySQL 8.0+ is required; MySQL 8.4 LTS is recommended.
+- Configure MYSQL_HOST, MYSQL_PORT, MYSQL_DATABASE, MYSQL_USER and MYSQL_PASSWORD.
+- Use a dedicated database and least-privilege account.
+- Run one writable ImageDepot instance per library/database. Multiple writers sharing a data directory are not supported.
+- Keep the image directories on persistent storage. MySQL stores metadata, hashes, IDs and task state; it does not store image BLOBs.
+
 ## Storage layout
 
-```text
+~~~text
 data/
-├── index.json
-├── logs/
-│   └── YYYY-MM-DD.log
+├── index.json             # legacy 1.4.0 import input, preserved after migration
+├── index-export.json      # optional export
+├── logs/YYYY-MM-DD.log
 └── images/
-    ├── UP/       # New uploads and files waiting for processing
-    ├── PC/       # Indexed PC WebP files
-    ├── PE/       # Indexed PE WebP files
-    └── error/    # Rejected, duplicate, similar and failed inputs
-```
+    ├── UP/                # incoming and pending files
+    ├── PC/                # indexed PC WebP images
+    ├── PE/                # indexed PE WebP images
+    └── error/             # quarantined original inputs
+~~~
 
-Only put new files in `images/UP/` or its subdirectories. Do not manually place files in `PC/` or `PE/` unless you understand the reconciliation rules. The `error/` directory is quarantine storage and is not watched by the importer.
+Only put new inputs into UP. The importer does not watch error. Error files retain their original bytes and are never automatically deleted.
+
+## Database schema
+
+| Table | Purpose |
+|---|---|
+| images | committed image rows, UID, category/ID, relative path, dimensions, size, timestamps and SHA/pHash |
+| pending | reserved ID and input metadata for in-flight work |
+| repair_jobs | write-ahead journal for a file rename and number-compaction task |
+| schema_migrations | applied schema and legacy-index migration markers |
+
+The images primary key is (type, image_id). image_uid is a stable UUID unique across images. Numeric IDs and file_path may change during compaction; image_uid and image content hashes do not.
+
+## 1.4.0 to 2.0.0 migration
+
+Read docs/MIGRATION-2.0.0.md before upgrading. On first initialization, if MySQL is empty and has no schema migration marker, the service imports index.json in a MySQL transaction. The JSON source is not renamed, rewritten or deleted. A non-empty database without its migration marker is rejected rather than overwritten.
+
+Do not run 1.4.0 and 2.0.0 against the same writable data directory at the same time. 1.4.0 does not understand MySQL and cannot see writes or compactions performed by 2.0.0.
 
 ## Upload processing
 
-Copy files into `images/UP/`. The service waits for the file to become stable, verifies its actual content, checks duplicates, classifies it as PC or PE, assigns the smallest available ID in that category, and stores a WebP. A source file is removed from UP only after the output image and index record have both been committed.
+Copy new files to images/UP/. The service waits for stable writes, validates real content, hashes the source, performs duplicate checks, reserves a category-specific ID in MySQL, writes/preserves WebP, commits the image row and pending removal in a transaction, then removes the source from UP.
 
-Supported input formats are JPEG, PNG, WebP, GIF, AVIF, and TIFF. Valid WebP inputs are preserved byte-for-byte. Other supported formats are converted to WebP.
-
-## Error quarantine
-
-All files that cannot or should not be imported are moved into `images/error/`, preserving the original bytes. This includes:
-
-- Exact SHA-256 duplicates.
-- Re-encoded duplicates confirmed by pixel comparison.
-- pHash-similar images that do not meet the pixel duplicate threshold.
-- Non-image, corrupt, unsupported, empty, and oversized files.
-- Conversion, output-write, or commit failures.
-- Previously managed files with invalid names or duplicate IDs.
-
-Filenames retain a reason marker such as `DUPLICATE_OF`, `SIMILAR_TO`, or `REJECTED_NOT_IMAGE`. Name collisions receive a numeric suffix. Files in error are not indexed, do not reserve IDs, are not watched, and are never automatically deleted. After review and repair, manually move an input back to UP and remove its status suffix before retrying.
-
-During the first startup after upgrading from 1.3.0, files already in UP with a recognized duplicate/similar/rejected marker are migrated into `images/error/`. This is a move, not a content rewrite; their original bytes are retained.
-
-The default `MAX_INPUT_BYTES=52428800` (50 MiB) is a per-file limit, not a total upload-batch limit. `MAX_IMAGE_PIXELS` defaults to `60000000`; set it to `0` to disable Sharp's pixel-count guard. This does not remove the per-file size limit or provide unlimited memory. Very large images and high concurrency can exhaust available RAM.
+Supported formats: JPEG, PNG, WebP, GIF, AVIF and TIFF. Valid WebP input is copied byte-for-byte. Other supported formats are converted to WebP.
 
 ## Duplicate detection
 
-Each upload is checked in this order:
+1. SHA-256 checks byte-identical files.
+2. 64-bit DCT pHash screens visual candidates by Hamming distance (default 5).
+3. Same-dimension candidates may receive streamed RGB pixel comparison using bounded row chunks.
 
-1. SHA-256 compares original-source and indexed output hashes for byte-identical files.
-2. A 64-bit DCT pHash screens visual candidates using Hamming distance. Default `DUPLICATE_PHASH_MAX_DISTANCE=5`; value `0` disables pHash matching.
-3. When enabled, same-dimension pHash candidates are decoded into oriented sRGB RGB streams and compared in bounded row chunks. The comparison calculates decoded-pixel SHA-256, MAE, RMSE, maximum channel difference, different-pixel percentage, and PSNR.
+A re-encoded duplicate must have identical decoded pixel hashes, or satisfy both MAE <= DUPLICATE_PIXEL_MAE_MAX and PSNR >= DUPLICATE_PIXEL_PSNR_MIN_DB. Defaults are 3 and 35 dB. Other pHash candidates are marked as similar, not exact duplicates. Different dimensions are not resized. No original error/quarantine file is automatically removed.
 
-A candidate is classified as a re-encoded duplicate when decoded pixels are identical, or when both configured thresholds are satisfied: `MAE <= DUPLICATE_PIXEL_MAE_MAX` and `PSNR >= DUPLICATE_PIXEL_PSNR_MIN_DB`. Defaults are MAE 3 and PSNR 35 dB. Candidates that do not meet the pixel threshold remain visual-similarity cases. Different dimensions are not resized to force a pixel match; they remain pHash similarity candidates only.
+Pixel comparison metrics include decoded-pixel SHA-256, MAE, RMSE, maximum channel difference, different-pixel percentage and PSNR. The percentage alone is not a duplicate decision.
 
-Pixel comparison reads bounded chunks of rows to avoid keeping both fully decoded source images in memory. `DUPLICATE_PIXEL_COMPARE_CHUNK_ROWS` controls chunk height; larger chunks consume more memory. This algorithm is not semantic AI and does not reliably detect heavily cropped, rotated, watermarked, or edited copies.
+## Delete detection and number compaction
 
-## UP recursion and cleanup
+### Fast path
 
-- `UP_RECURSION_DEPTH=30` scans and watches up to 30 nested directory levels; root files are always included. A value of `0` means root-level files only. Files deeper than the configured limit are left untouched.
-- Empty UP subdirectories are removed in a bottom-up pass after a startup batch or after the configured live cleanup delay.
-- Only directories verified empty at the time of `rmdir` are removed. Hidden files and symlinks are not followed or deleted.
+Chokidar watches PC and PE independently. On a numbered WebP unlink event, the service waits IMAGE_DELETE_CONFIRM_MS (default 1500 ms) before reconciling the category. Repeated events are debounced by category. Random API ENOENT responses schedule the same repair path.
 
-`UP_DIRECTORY_CLEANUP_DELAY_MS` defaults to `10000` ms. Recreate the container or restart the portable process after changing environment variables.
+Permission errors and transient I/O errors are not treated as deletions. The random API does not remove a row for a generic stream error.
 
-## Concurrent processing
+### Fallback path
 
-`PROCESS_CONCURRENCY` controls simultaneous image-processing workers. It accepts 1–32 and defaults to 2. File verification, hashing, pixel comparison, and conversion can run concurrently. ID reservation, pending records, manifest updates, and final commits are synchronized to prevent duplicate ID allocation and index corruption.
+RECONCILIATION_INTERVAL_MS defaults to 600000 ms (10 minutes). Startup also performs a full directory/index reconciliation. Set to 0 to disable only the periodic timer; event watching and startup reconciliation remain enabled.
 
-Higher concurrency may increase CPU and memory usage, especially when pixel comparison is enabled. Start at 2 on smaller NAS devices and increase only after measuring real workloads.
+Unchanged files reuse saved stat metadata to avoid recalculating SHA-256 and pHash. The fallback checks directory entries and file stat information; it does not decode every unchanged image on each pass.
 
-Periodic PC/PE reconciliation waits for active uploads to finish and temporarily pauses new work. It does not overlap an upload manifest mutation. The next fixed-delay timer is scheduled after reconciliation completes.
+### Tail-to-gap compaction
+
+PC and PE are independent. For each category, find the smallest missing number and the highest valid existing numbered image. Move the tail file to the gap, update the MySQL row and repeat. If the highest number itself was deleted, no move is needed; the last ID naturally contracts.
+
+Example: deleting PC/1200.webp when PC/10000.webp is the tail moves the file bytes from 10000 to 1200 and contracts the tail to 9999. The image is not re-encoded, re-hashed or reclassified. image_uid remains the same; the numeric ID and path change.
+
+### Crash recovery
+
+Filesystem rename and MySQL commit are not one atomic operation. Before moving a file, ImageDepot inserts a repair_jobs row with source, temporary and target paths. It then moves source → temporary → target and commits the new ID/path and job completion in one MySQL transaction.
+
+On startup:
+- target exists and source/temp do not: complete the MySQL commit;
+- temporary exists and source/target do not: finish the move, then commit;
+- source exists and temporary/target do not: resume the move;
+- any ambiguous path combination: mark the job blocked, log it and preserve files without overwrite/delete.
+
+Review blocked jobs in MySQL and their matching log entries before manual intervention. Do not remove .repair-*.tmp files until the job state and actual paths are reconciled. If recovery is unresolved, the service stays unready and rejects random-image requests with HTTP 503; restart only after correcting the repair state. A MySQL advisory lock is held for the lifetime of the service to prevent a second writer from opening the same database.
+
+## Stable API identity
+
+Existing endpoints and headers remain. X-Image-UID is added alongside X-Image-ID, X-Image-Type and X-Image-Key. Numeric IDs can change after compaction. Store X-Image-UID when a caller needs a permanent image identity.
+
+## Concurrency and performance
+
+PROCESS_CONCURRENCY controls image-processing workers, 1–32 (default 2). Image verification, hashing, pixel comparison and conversion run concurrently. ID reservations and DB mutations are serialized by the in-process reservation queue and protected by MySQL primary keys/transactions.
+
+Higher concurrency increases CPU and memory usage, especially with high-resolution pixel comparisons. Choose a value from real NAS measurements. A high worker limit does not mean all workers will saturate CPU at all times.
+
+Duplicate candidate indexes are built at startup and incrementally maintained for new/pending images rather than rebuilt in the per-upload reservation critical section. Per-category random image lists are cached and updated with the index.
 
 ## Daily logs
 
-Logs are written to `data/logs/YYYY-MM-DD.log`, one file per local calendar day. Entries contain an ISO timestamp, a level, an action message, and structured context.
+Logs are written to data/logs/YYYY-MM-DD.log, one file per local calendar day. Entries contain an ISO timestamp, level, action and structured context.
 
-`LOG_LEVEL` supports:
+- LOG_LEVEL=trace: trace, debug, info, warn and error.
+- LOG_LEVEL=debug: debug, info, warn and error.
+- LOG_LEVEL=info: info, warn and error.
+- LOG_LEVEL=warn: warn and error.
+- LOG_LEVEL=off: disable file logging.
+- LOG_RETENTION_DAYS=30: retain the current day and previous 29 calendar days; 0 disables automatic deletion.
 
-| Value | Recorded levels |
-|---|---|
-| `trace` | Trace, debug, info, warn, error |
-| `debug` | Debug, info, warn, error |
-| `info` | Info, warn, error (default) |
-| `warn` | Warn and error |
-| `off` | Disable file logging |
+Retention cleanup only removes files named YYYY-MM-DD.log inside the logs folder.
 
-`LOG_RETENTION_DAYS=30` keeps the current day plus the previous 29 calendar days. Set it to `0` to disable automatic log deletion. Retention cleanup only removes daily `YYYY-MM-DD.log` files and does not touch other content under the logs directory.
+## Exporting the index
 
-## Reconciliation and statistics
+Export the current MySQL state without overwriting the legacy import file:
 
-At startup and every `RECONCILIATION_INTERVAL_MS` milliseconds (default 30 minutes), ImageDepot checks numbered WebP files in PC/PE against `index.json`. New valid files are adopted, missing images release their ID, and unchanged files reuse previously stored metadata and hashes.
+~~~bash
+# Source checkout
+npm run export:index
+node scripts/export-index.js /path/to/index-export.json
 
-Set `RECONCILIATION_INTERVAL_MS=0` to disable the periodic timer while retaining startup reconciliation. The API stats response includes image counts, next IDs, reconciliation status, and processing concurrency/active worker/queue counters.
+# Docker container
+docker exec image-depot node /opt/image-depot/app/scripts/export-index.js /data/index-export.json
+
+# Linux x86_64 portable bundle, from its root directory
+set -a; . ./.env; set +a
+./bin/node ./app/scripts/export-index.js ./data/index-export.json
+~~~
+
+The export is a JSON v2-compatible manifest containing images, pending records and their stable UID fields. It is for audit, migration and recovery; MySQL remains authoritative during normal 2.0 operation.
 
 ## Docker
 
-```bash
+~~~bash
 cp .env.example .env
+# Configure MySQL connectivity and credentials.
 mkdir -p data/images/{UP,PC,PE,error} data/logs
-docker compose up -d --build
-docker compose logs -f image-depot
-```
+docker compose -f docker-compose.ghcr.yml up -d
+docker compose -f docker-compose.ghcr.yml logs -f image-depot
+~~~
 
-The GHCR image is `ghcr.io/3272780473/image-depot`. Pin a release tag or SHA digest for a stable production deployment.
+In Docker, DATA_DIR=/data. MYSQL_HOST must be reachable from the container. 127.0.0.1 points to the container itself unless MySQL shares that network namespace.
 
 ## Linux x86_64 portable runtime
 
-The portable tarball includes a Linux x86_64 Node.js ELF runtime, JavaScript application files, Sharp native dependencies, and a launcher. It does not require a separately installed host Node.js runtime. It is a self-contained runtime directory rather than one statically linked ImageDepot ELF file, because Sharp includes native platform dependencies.
+The portable archive contains a bundled Node.js x86_64 ELF, application source, Sharp native modules and launcher. It targets glibc and requires a reachable MySQL 8+ server. It is not a single statically linked application ELF.
 
-Build on Linux x86_64 with Node.js 24, npm, and tar:
-
-```bash
+~~~bash
 npm ci
 npm run build:linux:x64
-```
+~~~
 
-Extract the generated `dist/image-depot-linux-x86_64-v*.tar.gz`, copy `.env.example` to `.env`, edit the settings, then run `./image-depot`. The bundle targets Linux x86_64 with glibc.
+## LTS
 
-The Docker image is assembled from the same runtime and production dependencies used by the portable bundle.
-
-## Backups and single-instance rule
-
-Keep `index.json`, PC, PE, UP, error, and logs on persistent storage. Error files are retained until manually reviewed. Run only one ImageDepot process per `DATA_DIR`; shared writable volumes across multiple instances are not supported.
+ImageDepot 2.0.0 is the first LTS release. Its stated maintenance window ends 2027-12-19. Critical/security/data-integrity fixes are prioritized during this period. See docs/LTS.md.

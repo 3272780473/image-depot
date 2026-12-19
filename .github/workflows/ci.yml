@@ -7,41 +7,77 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: image_depot_ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: image_depot_ci
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm ci --no-audit --no-fund
+          cache: npm
+      - name: Install dependencies and refresh lockfile
+        run: |
+          npm install --no-audit --no-fund
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && ! git diff --quiet -- package-lock.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package-lock.json
+            git commit -m "build: refresh npm lockfile for MySQL LTS"
+            git push origin "HEAD:$GITHUB_HEAD_REF"
+          fi
       - run: npm test
       - run: npm run check
       - run: docker build --build-arg NODE_IMAGE=node:24-bookworm-slim -t image-depot:test .
       - name: Build Linux x86_64 portable runtime bundle
         run: docker run --rm --user 0:0 -v "${{ github.workspace }}:/workspace" -w /workspace node:24-bookworm-slim sh scripts/build-linux-x64.sh
-      - name: Smoke-test Docker runtime
+      - name: Smoke-test Docker runtime with MySQL
         run: |
-          docker run --rm -d --name image-depot-docker-smoke -p 39172:3000 --tmpfs /data:rw,size=100m,uid=1000,gid=1000 -e LOG_LEVEL=off image-depot:test
+          docker run --rm -d --network host --name image-depot-docker-smoke --tmpfs /data:rw,size=100m,uid=1000,gid=1000 \
+            -e HOST=127.0.0.1 -e PORT=39172 -e MYSQL_HOST=127.0.0.1 \
+            -e MYSQL_DATABASE=image_depot_ci -e MYSQL_USER=root -e MYSQL_PASSWORD=root \
+            -e LOG_LEVEL=off image-depot:test
           trap 'docker stop image-depot-docker-smoke >/dev/null 2>&1 || true' EXIT
-          for attempt in $(seq 1 30); do
+          for attempt in $(seq 1 45); do
             if curl -fsS http://127.0.0.1:39172/healthz > /tmp/image-depot-docker-health.json; then
               break
             fi
             sleep 1
           done
           grep -q '"status":"ok"' /tmp/image-depot-docker-health.json
-      - name: Smoke-test portable x86_64 runtime
+      - name: Smoke-test portable x86_64 runtime with MySQL
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/image-depot-portable-data"
-          DATA_DIR="$RUNNER_TEMP/image-depot-portable-data" HOST=127.0.0.1 PORT=39173 LOG_LEVEL=off dist/image-depot-linux-x86_64/image-depot > "$RUNNER_TEMP/image-depot-portable.log" 2>&1 &
+          DATA_DIR="$RUNNER_TEMP/image-depot-portable-data" HOST=127.0.0.1 PORT=39173 \
+            MYSQL_HOST=127.0.0.1 MYSQL_DATABASE=image_depot_ci MYSQL_USER=root MYSQL_PASSWORD=root LOG_LEVEL=off \
+            dist/image-depot-linux-x86_64/image-depot > "$RUNNER_TEMP/image-depot-portable.log" 2>&1 &
           PID=$!
           trap 'kill "$PID" >/dev/null 2>&1 || true; wait "$PID" >/dev/null 2>&1 || true' EXIT
-          for attempt in $(seq 1 30); do
+          for attempt in $(seq 1 45); do
             if curl -fsS http://127.0.0.1:39173/healthz > "$RUNNER_TEMP/image-depot-portable-health.json"; then
               break
             fi

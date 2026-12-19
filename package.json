@@ -1,8 +1,8 @@
 {
   "name": "image-depot",
-  "version": "1.4.0",
+  "version": "2.0.0",
   "private": false,
-  "description": "A lightweight filesystem-backed image resource management and delivery service.",
+  "description": "A MySQL-indexed filesystem image ingestion, integrity repair and delivery service.",
   "type": "module",
   "engines": {
     "node": ">=20.19.0"
@@ -10,12 +10,14 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "check": "node --check src/config.js && node --check src/index.js && node --check src/library.js && node --check src/server.js && node --check src/manifest.js && node --check src/classifier.js && node --check src/id.js && node --check src/phash.js && node --check src/logger.js && node --check src/pixel-compare.js",
+    "check": "node --check src/config.js && node --check src/index.js && node --check src/library.js && node --check src/server.js && node --check src/manifest.js && node --check src/mysql-store.js && node --check src/testing/memory-store.js && node --check scripts/export-index.js && node --check src/classifier.js && node --check src/id.js && node --check src/phash.js && node --check src/logger.js && node --check src/pixel-compare.js",
     "test": "node --test",
-    "build:linux:x64": "sh scripts/build-linux-x64.sh"
+    "build:linux:x64": "sh scripts/build-linux-x64.sh",
+    "export:index": "node scripts/export-index.js"
   },
   "dependencies": {
     "chokidar": "6.0.1",
-    "sharp": "0.35.6"
+    "sharp": "0.35.6",
+    "mysql2": "3.27.0"
   }
 }
