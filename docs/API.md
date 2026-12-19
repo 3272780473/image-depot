@@ -1,71 +1,55 @@
 # API Reference
 
-Base URL example: `http://localhost:3000`
+Base URL example: http://localhost:3000
 
-## `GET /api/random`
+## GET /api/random
 
 Returns one random WebP image from the selected category.
 
-### Query parameters
-
-| Name | Required | Values | Description |
+| Query parameter | Required | Values | Description |
 |---|---|---|---|
-| `type` | No | `PC`, `PE`, `auto` | Category selector. Defaults to `auto`. |
-| `t` | No | timestamp/string | Cache-busting URL variable. It does not affect random selection. |
+| type | No | PC, PE, auto | Category selector; defaults to auto |
+| t | No | timestamp/string | Optional cache-busting variable |
 
-`auto` chooses PE for mobile User-Agent strings (`Android`, `iPhone`, `iPad`, `Mobile`, etc.) and PC otherwise. Explicit `type` takes precedence. PC and PE are selected from separate directories and independent ID sequences.
+auto chooses PE for mobile User-Agent strings and PC otherwise. Explicit type takes precedence. The response returns image/webp bytes and no-store cache headers. Identity headers are X-Image-ID, X-Image-Type, and X-Image-Key.
 
-### Success response
+## GET /api/stats
 
-- Status: `200 OK`
-- Content-Type: `image/webp`
-- Headers: `Cache-Control: no-store, no-cache, max-age=0, must-revalidate`, `Pragma: no-cache`, `Expires: 0`, `Surrogate-Control: no-store`, `CDN-Cache-Control: no-store`
-- Identity headers: `X-Image-ID`, `X-Image-Type`, `X-Image-Key`
-- Download filename: category-qualified, for example `PC-1001.webp` or `PE-1001.webp`
+Returns image counts, next category IDs, reconciliation status, and processing concurrency.
 
-The composite identity is `type:id`; numeric IDs may overlap between categories.
+Example:
 
-### Errors
-
-| Status | Meaning |
-|---|---|
-| `400` | Invalid `type` value |
-| `404` | No image is available in the requested category |
-| `405` | HTTP method is not supported |
-
-### Examples
-
-```bash
-curl -o random.webp 'http://localhost:3000/api/random?type=PC&t=1730000000000'
-curl -o random.webp 'http://localhost:3000/api/random?type=auto&t='$(date +%s%3N)
-```
-
-## `GET /api/stats`
-
-Returns the image counts and the next available ID for each category:
-
-```json
+~~~json
 {
-  "total": 120,
-  "PC": 80,
-  "PE": 40,
+  "total": 3097,
+  "PC": 1331,
+  "PE": 1766,
   "pending": 0,
+  "processing": {
+    "concurrency": 2,
+    "activeWorkers": 0,
+    "queuedFiles": 0
+  },
   "nextIds": {
-    "PC": 1081,
-    "PE": 1041
+    "PC": 2332,
+    "PE": 2767
   },
   "reconciliation": {
     "intervalMs": 1800000,
-    "lastCompletedAt": "2026-12-18T00:30:00.000Z",
-    "lastDurationMs": 842,
+    "lastCompletedAt": "2026-12-19T00:00:00.000Z",
+    "lastDurationMs": 401,
     "completedRuns": 2
   },
-  "updatedAt": "2026-12-18T00:30:00.000Z"
+  "updatedAt": "2026-12-19T00:00:00.000Z"
 }
-```
+~~~
 
-The PC and PE sequences are independent. There is no longer a single global `nextId`. The `reconciliation` object reports the configured interval, last completion time, last duration, and number of completed startup/periodic scans. Set `RECONCILIATION_INTERVAL_MS=0` to disable periodic scans; startup reconciliation still runs.
+The processing object exposes the configured PROCESS_CONCURRENCY value, the number of active workers, and the number of queued files.
 
-## `GET /healthz`
+## GET /healthz
 
-Returns HTTP 200 with `{"status":"ok"}` after startup reconciliation has completed; returns 503 while the library is initializing.
+Returns HTTP 200 with {"status":"ok"} after startup reconciliation completes, and HTTP 503 while the library is initializing.
+
+## HTTP methods
+
+Only GET, HEAD, and OPTIONS are supported. Other methods return 405.
