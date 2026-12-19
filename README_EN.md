@@ -52,6 +52,10 @@ Logs are written to one file per local calendar day: data/logs/YYYY-MM-DD.log. E
 - LOG_LEVEL: info, debug, warn, trace, or off.
 - LOG_RETENTION_DAYS: defaults to 30 calendar days; 0 disables automatic cleanup.
 
+## Configuration
+
+Use the grouped `.env.example` file as a starting point. In addition to the image and duplicate thresholds, the key settings are HOST, PORT, PROCESS_CONCURRENCY, LOG_LEVEL, and LOG_RETENTION_DAYS. DATA_DIR defaults to `./data` for portable mode; Docker mounts the host data directory at `/data` inside the container.
+
 ## Docker quick start
 
 ~~~bash
