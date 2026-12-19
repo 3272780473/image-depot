@@ -60,11 +60,12 @@ export class DailyLogger {
     const cutoff = new Date(now);
     cutoff.setHours(0, 0, 0, 0);
     cutoff.setDate(cutoff.getDate() - this.retentionDays);
+    if (this.retentionDays > 0) cutoff.setDate(cutoff.getDate() + 1);
     const cutoffKey = localDateKey(cutoff);
     let removed = 0;
 
     for (const entry of entries) {
-      if (!entry.isFile() || !/^\\d{4}-\\d{2}-\\d{2}\\.log$/.test(entry.name)) continue;
+      if (!entry.isFile() || !/^\d{4}-\d{2}-\d{2}\.log$/.test(entry.name)) continue;
       const day = entry.name.slice(0, 10);
       if (day < cutoffKey) {
         await fs.unlink(path.join(this.directory, entry.name));
@@ -81,7 +82,7 @@ export class DailyLogger {
     const day = localDateKey(now);
     const timestamp = now.toISOString();
     const suffix = details === undefined ? '' : ` ${JSON.stringify(details)}`;
-    const line = `${timestamp} [${level.toUpperCase()}] ${String(message)}${suffix}\\n`;
+    const line = `${timestamp} [${level.toUpperCase()}] ${String(message)}${suffix}\n`;
     const file = path.join(this.directory, `${day}.log`);
 
     this.queue = this.queue.then(async () => {
@@ -92,7 +93,7 @@ export class DailyLogger {
       }
       await fs.appendFile(file, line, { encoding: 'utf8', mode: 0o640 });
     }).catch((error) => {
-      process.stderr.write(`ImageDepot logger failure: ${error.message}\\n`);
+      process.stderr.write(`ImageDepot logger failure: ${error.message}\n`);
     });
     return this.queue;
   }
