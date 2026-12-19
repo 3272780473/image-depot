@@ -905,11 +905,9 @@ export class ImageLibrary {
       await this.watcher.close();
       this.watcher = null;
     }
-    await Promise.allSettled([...this.activeTasks]);
-    while (this.uploadQueue.length) {
-      this.pumpUploadQueue();
+    while (this.activeTasks.size || this.uploadQueue.length) {
+      if (this.uploadQueue.length) this.pumpUploadQueue();
       if (this.activeTasks.size) await Promise.allSettled([...this.activeTasks]);
-      else break;
     }
     await this.reservationQueue.catch(() => {});
     await this.queue.catch(() => {});
