@@ -952,12 +952,15 @@ export class ImageLibrary {
       await this.watcher.close();
       this.watcher = null;
     }
+    // Let an in-flight reconciliation finish before resuming queued uploads.
+    await this.queue.catch(() => {});
+    this.uploadsPaused = false;
     while (this.activeTasks.size || this.uploadQueue.length) {
       if (this.uploadQueue.length) this.pumpUploadQueue();
       if (this.activeTasks.size) await Promise.allSettled([...this.activeTasks]);
+      else if (this.uploadQueue.length) await new Promise((resolve) => setTimeout(resolve, 10));
     }
     await this.reservationQueue.catch(() => {});
-    await this.queue.catch(() => {});
     await this.removeEmptyUploadDirectories().catch((error) => {
       this.logger.warn('Final UP directory cleanup failed', { error: error.message });
     });
