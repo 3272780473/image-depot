@@ -97,6 +97,7 @@ export class ImageLibrary {
     this.uploadQueue = [];
     this.activeWorkers = 0;
     this.activeTasks = new Set();
+    this.uploadsPaused = false;
   }
 
   withReservationLock(task) {
@@ -424,16 +425,30 @@ export class ImageLibrary {
     this.reconciliationTimer.unref?.();
   }
 
+  async waitForUploadsIdle() {
+    while (this.activeWorkers > 0 || this.uploadQueue.length > 0) {
+      if (this.activeTasks.size) await Promise.allSettled([...this.activeTasks]);
+      else await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
   enqueueReconciliation() {
     if (this.closed) return Promise.resolve(null);
     if (this.reconciliationPromise) return this.reconciliationPromise;
 
     const run = this.queue.then(async () => {
       if (this.closed) return null;
-      this.logger.info('Starting scheduled PC/PE reconciliation.');
-      const result = await this.withReservationLock(() => this.reconcileOutputFolders());
-      this.logger.info('Scheduled reconciliation completed', result);
-      return result;
+      await this.waitForUploadsIdle();
+      this.uploadsPaused = true;
+      try {
+        this.logger.info('Starting scheduled PC/PE reconciliation.');
+        const result = await this.withReservationLock(() => this.reconcileOutputFolders());
+        this.logger.info('Scheduled reconciliation completed', result);
+        return result;
+      } finally {
+        this.uploadsPaused = false;
+        this.pumpUploadQueue();
+      }
     });
 
     this.reconciliationPromise = run
@@ -594,11 +609,16 @@ export class ImageLibrary {
     let cursor = 0;
     const concurrency = Math.max(1, Math.min(32, this.config.processingConcurrency || 2));
     const worker = async () => {
-      while (cursor < files.length) {
-        const current = files[cursor++];
-        await this.processUpload(current).catch((error) => {
-          this.logger.error('Upload worker failed', { file: current, error: error.message });
-        });
+      this.activeWorkers += 1;
+      try {
+        while (cursor < files.length) {
+          const current = files[cursor++];
+          await this.processUpload(current).catch((error) => {
+            this.logger.error('Upload worker failed', { file: current, error: error.message });
+          });
+        }
+      } finally {
+        this.activeWorkers -= 1;
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, () => worker()));
@@ -622,11 +642,7 @@ export class ImageLibrary {
     return destination;
   }
 
-  async preparePending(
-    sourcePath,
-    reservedRecords = [...this.manifest.images, ...this.manifest.pending],
-    duplicateIndex = this.createDuplicateIndex(reservedRecords)
-  ) {
+  async inspectUpload(sourcePath) {
     if (!(await exists(sourcePath)) || isMarkedUploadFile(sourcePath)) return null;
     const stat = await fs.stat(sourcePath);
     if (!stat.isFile()) return null;
@@ -659,8 +675,7 @@ export class ImageLibrary {
       return null;
     }
 
-    // Metadata alone only reads the image header. Decode a small raster to catch
-    // files renamed to .jpg/.png that have a valid-looking header but corrupt data.
+    // Decode a small raster to catch corrupt files with plausible headers.
     try {
       await sharp(sourcePath, {
         animated: true,
@@ -674,42 +689,59 @@ export class ImageLibrary {
       return null;
     }
 
-    const sourceSha256 = await fileHash(sourcePath);
-    const exactMatch = this.findDuplicate(sourceSha256, null, duplicateIndex);
+    let sourceSha256;
+    let pHash;
+    try {
+      sourceSha256 = await fileHash(sourcePath);
+      pHash = await computePerceptualHash(sourcePath, this.config.maxImagePixels);
+    } catch (error) {
+      this.logger.warn('Unable to hash image; quarantining input', { file: sourcePath, error: error.message });
+      await this.markUploadFile(sourcePath, 'NOT_IMAGE');
+      return null;
+    }
+
+    const dimensions = orientedSize(metadata);
+    return {
+      sourceSha256,
+      pHash,
+      width: dimensions.width,
+      height: dimensions.height
+    };
+  }
+
+  async preparePending(sourcePath, inspection, reservedRecords, duplicateIndex) {
+    if (!inspection || !(await exists(sourcePath))) return null;
+
+    const exactMatch = this.findDuplicate(inspection.sourceSha256, null, duplicateIndex);
     if (exactMatch) {
       await this.markDuplicate(sourcePath, exactMatch);
       return null;
     }
 
-    let pHash;
-    try {
-      pHash = await computePerceptualHash(sourcePath, this.config.maxImagePixels);
-    } catch {
-      await this.markUploadFile(sourcePath, 'NOT_IMAGE');
-      return null;
-    }
-    const similarMatch = this.findDuplicate(sourceSha256, pHash, duplicateIndex);
+    const similarMatch = this.findDuplicate(inspection.sourceSha256, inspection.pHash, duplicateIndex);
     if (similarMatch) {
       let match = similarMatch;
       if (this.config.duplicatePixelCompare !== false) {
-        const existingPath = path.join(this.directories.root, similarMatch.image.file);
+        const existingPath = path.join(this.directories.root, similarMatch.image.file || imageRelativePath(similarMatch.image.type, similarMatch.image.id));
         try {
-          const pixelMetrics = await comparePixelImages(sourcePath, existingPath, {
-            maxImagePixels: this.config.maxImagePixels,
-            chunkRows: this.config.duplicatePixelCompareChunkRows
-          });
-          if (isReencodedDuplicate(pixelMetrics, {
-            maxMae: this.config.duplicatePixelMaeMax,
-            minPsnrDb: this.config.duplicatePixelPsnrMinDb
-          })) {
-            match = {
-              ...similarMatch,
-              kind: 'DUPLICATE',
-              pixelMetrics,
-              duplicateReason: pixelMetrics.pixelIdentical ? 'PIXELS_IDENTICAL' : 'REENCODED_PIXEL_MATCH'
-            };
-          } else {
-            match = { ...similarMatch, pixelMetrics };
+          if (await exists(existingPath)) {
+            const pixelMetrics = await comparePixelImages(sourcePath, existingPath, {
+              maxImagePixels: this.config.maxImagePixels,
+              chunkRows: this.config.duplicatePixelCompareChunkRows
+            });
+            if (isReencodedDuplicate(pixelMetrics, {
+              maxMae: this.config.duplicatePixelMaeMax,
+              minPsnrDb: this.config.duplicatePixelPsnrMinDb
+            })) {
+              match = {
+                ...similarMatch,
+                kind: 'DUPLICATE',
+                pixelMetrics,
+                duplicateReason: pixelMetrics.pixelIdentical ? 'PIXELS_IDENTICAL' : 'REENCODED_PIXEL_MATCH'
+              };
+            } else {
+              match = { ...similarMatch, pixelMetrics };
+            }
           }
         } catch (error) {
           this.logger.warn('Pixel-level duplicate comparison failed; preserving pHash similarity classification', {
@@ -723,18 +755,17 @@ export class ImageLibrary {
       return null;
     }
 
-    const dimensions = orientedSize(metadata);
-    const type = classifyImage(dimensions.width, dimensions.height, this.config.pcMinAspectRatio);
+    const type = classifyImage(inspection.width, inspection.height, this.config.pcMinAspectRatio);
     const id = findFirstMissingId(reservedRecords, type, this.manifest.firstImageId);
     return {
       id,
       type,
       file: imageRelativePath(type, id),
       sourceName: path.relative(this.directories.upload, sourcePath).split(path.sep).join('/'),
-      sourceSha256,
-      pHash,
-      width: dimensions.width,
-      height: dimensions.height,
+      sourceSha256: inspection.sourceSha256,
+      pHash: inspection.pHash,
+      width: inspection.width,
+      height: inspection.height,
       startedAt: new Date().toISOString()
     };
   }
@@ -751,7 +782,7 @@ export class ImageLibrary {
 
   pumpUploadQueue() {
     const concurrency = Math.max(1, Math.min(32, this.config.processingConcurrency || 2));
-    while (this.activeWorkers < concurrency && this.uploadQueue.length) {
+    while (!this.uploadsPaused && this.activeWorkers < concurrency && this.uploadQueue.length) {
       const item = this.uploadQueue.shift();
       this.activeWorkers += 1;
       const task = this.processUpload(item.filePath)
@@ -774,12 +805,24 @@ export class ImageLibrary {
       return;
     }
 
+    let inspection;
+    try {
+      inspection = await this.inspectUpload(sourcePath);
+    } catch (error) {
+      this.logger.error('Unable to inspect upload; quarantining input', { file: sourcePath, error: error.message });
+      await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
+        this.logger.error('Unable to quarantine failed upload', { file: sourcePath, error: markError.message });
+      });
+      return;
+    }
+    if (!inspection) return;
+
     let pending;
     try {
       pending = await this.withReservationLock(async () => {
         const records = [...this.manifest.images, ...this.manifest.pending];
         const duplicateIndex = this.createDuplicateIndex(records);
-        const prepared = await this.preparePending(sourcePath, records, duplicateIndex);
+        const prepared = await this.preparePending(sourcePath, inspection, records, duplicateIndex);
         if (!prepared) return null;
         this.manifest.pending.push(prepared);
         await this.save();
@@ -787,7 +830,7 @@ export class ImageLibrary {
         return prepared;
       });
     } catch (error) {
-      this.logger.error('Unable to inspect upload; quarantining input', { file: sourcePath, error: error.message });
+      this.logger.error('Unable to reserve upload; quarantining input', { file: sourcePath, error: error.message });
       await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
         this.logger.error('Unable to quarantine failed upload', { file: sourcePath, error: markError.message });
       });
@@ -862,8 +905,10 @@ export class ImageLibrary {
   }
 
   async removeMissingImage(type, id) {
-    this.manifest.images = this.manifest.images.filter((image) => recordKey(image) !== imageKey(type, id));
-    await this.save();
+    return this.withReservationLock(async () => {
+      this.manifest.images = this.manifest.images.filter((image) => recordKey(image) !== imageKey(type, id));
+      await this.save();
+    });
   }
 
   pickRandom(type) {
