@@ -6,6 +6,7 @@ const LEVELS = Object.freeze({
   debug: 20,
   info: 30,
   warn: 40,
+  error: 50,
   off: Infinity
 });
 
@@ -100,7 +101,7 @@ export class DailyLogger {
   debug(message, details) { return this.log('debug', message, details); }
   info(message, details) { return this.log('info', message, details); }
   warn(message, details) { return this.log('warn', message, details); }
-  error(message, details) { return this.log('warn', message, details); }
+  error(message, details) { return this.log('error', message, details); }
 
   async flush() {
     await this.queue;
