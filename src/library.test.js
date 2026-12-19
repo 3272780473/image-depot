@@ -459,3 +459,37 @@ test('live watcher imports nested files and debounces a final empty-directory cl
     await fs.rm(fixture.dataDir, { recursive: true, force: true });
   }
 });
+
+test('processes uploads concurrently up to PROCESS_CONCURRENCY without colliding IDs', async () => {
+  const fixture = await createFixture({ processingConcurrency: 2 });
+  try {
+    fixture.library.config.duplicatePhashMaxDistance = 0;
+    let active = 0;
+    let maximumActive = 0;
+    const original = fixture.library.createPendingOutput.bind(fixture.library);
+    fixture.library.createPendingOutput = async (...args) => {
+      active += 1;
+      maximumActive = Math.max(maximumActive, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return await original(...args);
+      } finally {
+        active -= 1;
+      }
+    };
+
+    const colors = ['#ff0000', '#00aa00', '#0000ff', '#ffaa00'];
+    await Promise.all(colors.map((color, index) => {
+      const svg = Buffer.from(`<svg width="160" height="90" xmlns="http://www.w3.org/2000/svg"><rect width="160" height="90" fill="${color}"/><circle cx="${20 + index * 35}" cy="45" r="12" fill="#ffffff"/></svg>`);
+      return sharp(svg).png().toFile(path.join(fixture.directories.upload, `parallel-${index}.png`));
+    }));
+
+    await waitFor(() => fixture.library.manifest.images.length === 4, 10000);
+    assert.equal(maximumActive, 2);
+    assert.equal(new Set(fixture.library.manifest.images.map((image) => image.file)).size, 4);
+    assert.deepEqual(fixture.library.getStats().nextIds, { PC: 1005, PE: 1001 });
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
