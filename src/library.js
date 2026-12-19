@@ -266,7 +266,7 @@ export class ImageLibrary {
       fs.mkdir(this.directories.pe, { recursive: true })
     ]);
     this.logger.info('ImageDepot starting', { dataDir: this.config.dataDir, processingConcurrency: this.config.processingConcurrency });
-    this.manifest = await readManifest(this.directories.index, this.config.firstImageId);
+    this.manifest = await readManifest(this.directories.index, this.config.firstImageId, this.logger);
 
     this.initializing = true;
     this.watcher = chokidar.watch(this.directories.upload, {
