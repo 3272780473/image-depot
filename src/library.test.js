@@ -583,3 +583,21 @@ test('startup resumes a staged tail-to-gap repair after a simulated process inte
     await fs.rm(fixture.dataDir, { recursive: true, force: true });
   }
 });
+
+
+test('reserves the smallest free PC and PE IDs from incremental sets', async () => {
+  const fixture = await createFixture({ reconciliationIntervalMs: 0 });
+  try {
+    assert.equal(fixture.library.reserveNextId('PC'), 1001);
+    assert.equal(fixture.library.reserveNextId('PC'), 1002);
+    assert.equal(fixture.library.reserveNextId('PE'), 1001);
+    assert.equal(fixture.library.reserveNextId('PE'), 1002);
+
+    fixture.library.releaseReservedId('PC', 1001);
+    assert.equal(fixture.library.reserveNextId('PC'), 1001);
+    assert.equal(fixture.library.reserveNextId('PC'), 1003);
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});

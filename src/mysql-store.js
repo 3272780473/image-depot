@@ -117,7 +117,9 @@ export class MySqlIndexStore {
     this.config = config;
     this.pool = null;
     this.lockConnection = null;
-    this.lockName = 'image-depot:' + crypto.createHash('sha256').update(config.mysqlDatabase).digest('hex').slice(0, 48);
+    const dbLock = 'image-depot:db:' + crypto.createHash('sha256').update(config.mysqlDatabase).digest('hex').slice(0, 40);
+    const dataLock = 'image-depot:data:' + crypto.createHash('sha256').update(path.resolve(config.dataDir || './data')).digest('hex').slice(0, 39);
+    this.lockNames = [dbLock, dataLock];
     this.initialized = false;
   }
 
@@ -145,11 +147,18 @@ export class MySqlIndexStore {
 
     await this.pool.query('SELECT 1');
     this.lockConnection = await this.pool.getConnection();
-    const [[lock]] = await this.lockConnection.query('SELECT GET_LOCK(?, 0) AS acquired', [this.lockName]);
-    if (Number(lock.acquired) !== 1) {
-      this.lockConnection.release();
-      this.lockConnection = null;
-      throw new Error('Another ImageDepot process already holds the MySQL database lock. Only one writable instance is allowed per database.');
+    const acquired = [];
+    for (const lockName of this.lockNames) {
+      const [[lock]] = await this.lockConnection.query('SELECT GET_LOCK(?, 0) AS acquired', [lockName]);
+      if (Number(lock.acquired) !== 1) {
+        for (const acquiredName of acquired.reverse()) {
+          await this.lockConnection.query('SELECT RELEASE_LOCK(?)', [acquiredName]).catch(() => {});
+        }
+        this.lockConnection.release();
+        this.lockConnection = null;
+        throw new Error('Another ImageDepot process already uses this database or data directory. Only one writable instance is allowed per library.');
+      }
+      acquired.push(lockName);
     }
     await this.createSchema();
     await this.migrateLegacyJson(indexPath, firstImageId);
@@ -391,10 +400,12 @@ export class MySqlIndexStore {
 
   async close() {
     if (this.lockConnection) {
-      try {
-        await this.lockConnection.query('SELECT RELEASE_LOCK(?)', [this.lockName]);
-      } catch {
-        // Closing the MySQL connection also releases its advisory lock.
+      for (const lockName of [...this.lockNames].reverse()) {
+        try {
+          await this.lockConnection.query('SELECT RELEASE_LOCK(?)', [lockName]);
+        } catch {
+          // Closing the MySQL connection also releases its advisory lock.
+        }
       }
       this.lockConnection.release();
       this.lockConnection = null;

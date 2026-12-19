@@ -64,7 +64,7 @@ test('migrates JSON once, commits uploads transactionally, and repairs IDs witho
     try {
       await assert.rejects(
         competingStore.init(indexPath, 1001),
-        /Another ImageDepot process already holds the MySQL database lock/
+        /Another ImageDepot process already uses this database or data directory/
       );
     } finally {
       await competingStore.close();

@@ -112,6 +112,7 @@ export class ImageLibrary {
     this.internalFsEvents = new Set();
     this.duplicateIndex = null;
     this.imagesByType = { PC: [], PE: [] };
+    this.usedIds = { PC: new Set(), PE: new Set() };
     this.reservationQueue = Promise.resolve();
     this.uploadQueue = [];
     this.activeWorkers = 0;
@@ -522,11 +523,42 @@ export class ImageLibrary {
   }
 
   refreshRuntimeIndexes() {
+    const records = [...this.manifest.images, ...this.manifest.pending];
     this.imagesByType = {
       PC: this.manifest.images.filter((image) => image.type === 'PC'),
       PE: this.manifest.images.filter((image) => image.type === 'PE')
     };
-    this.duplicateIndex = this.createDuplicateIndex([...this.manifest.images, ...this.manifest.pending]);
+    this.usedIds = {
+      PC: new Set(records.filter((image) => image.type === 'PC').map((image) => Number(image.id))),
+      PE: new Set(records.filter((image) => image.type === 'PE').map((image) => Number(image.id)))
+    };
+    this.manifest.nextIds = {
+      PC: findFirstMissingId(records, 'PC', this.manifest.firstImageId),
+      PE: findFirstMissingId(records, 'PE', this.manifest.firstImageId)
+    };
+    this.duplicateIndex = this.createDuplicateIndex(records);
+  }
+
+  reserveNextId(type) {
+    const used = this.usedIds[type];
+    if (!used) throw new Error('Unsupported image category: ' + type);
+    let candidate = Number(this.manifest.nextIds?.[type]) || this.manifest.firstImageId;
+    while (used.has(candidate)) candidate += 1;
+    used.add(candidate);
+    let next = candidate + 1;
+    while (used.has(next)) next += 1;
+    this.manifest.nextIds[type] = next;
+    return candidate;
+  }
+
+  releaseReservedId(type, id) {
+    const used = this.usedIds[type];
+    if (!used) return;
+    used.delete(Number(id));
+    const current = Number(this.manifest.nextIds?.[type]) || this.manifest.firstImageId;
+    let next = Math.min(current, Number(id));
+    while (used.has(next)) next += 1;
+    this.manifest.nextIds[type] = next;
   }
 
   removeFromDuplicateIndex(record) {
@@ -987,7 +1019,7 @@ export class ImageLibrary {
     };
   }
 
-  async preparePending(sourcePath, inspection, reservedRecords, duplicateIndex) {
+  async preparePending(sourcePath, inspection, duplicateIndex) {
     if (!inspection || !(await exists(sourcePath))) return null;
 
     const exactMatch = this.findDuplicate(inspection.sourceSha256, null, duplicateIndex);
@@ -1034,7 +1066,7 @@ export class ImageLibrary {
     }
 
     const type = classifyImage(inspection.width, inspection.height, this.config.pcMinAspectRatio);
-    const id = findFirstMissingId(reservedRecords, type, this.manifest.firstImageId);
+    const id = this.reserveNextId(type);
     return {
       id,
       type,
@@ -1099,15 +1131,15 @@ export class ImageLibrary {
     let pending;
     try {
       pending = await this.withReservationLock(async () => {
-        const records = [...this.manifest.images, ...this.manifest.pending];
-        const duplicateIndex = this.duplicateIndex || this.createDuplicateIndex(records);
-        const prepared = await this.preparePending(sourcePath, inspection, records, duplicateIndex);
+        const duplicateIndex = this.duplicateIndex || this.createDuplicateIndex([...this.manifest.images, ...this.manifest.pending]);
+        const prepared = await this.preparePending(sourcePath, inspection, duplicateIndex);
         if (!prepared) return null;
         this.manifest.pending.push(prepared);
         try {
           await this.store.insertPending(prepared);
         } catch (error) {
           this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(prepared));
+          this.releaseReservedId(prepared.type, prepared.id);
           throw error;
         }
         this.addToDuplicateIndex(this.duplicateIndex, prepared);
@@ -1140,6 +1172,7 @@ export class ImageLibrary {
         await this.store.removePending(pending);
         this.manifest.pending = this.manifest.pending.filter((item) => recordKey(item) !== recordKey(pending));
         this.removeFromDuplicateIndex(pending);
+        this.releaseReservedId(pending.type, pending.id);
       });
       await this.markUploadFile(sourcePath, 'PROCESSING_ERROR').catch((markError) => {
         this.logger.error('Unable to quarantine failed upload', { file: sourcePath, error: markError.message });
