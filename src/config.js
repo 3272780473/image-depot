@@ -71,11 +71,20 @@ export const config = Object.freeze({
   processingConcurrency: boundedInt(process.env.PROCESS_CONCURRENCY, 2, 1, 32),
   logLevel: logLevelValue(process.env.LOG_LEVEL),
   logRetentionDays: nonNegativeInt(process.env.LOG_RETENTION_DAYS, 30),
-  reconciliationIntervalMs: nonNegativeInt(process.env.RECONCILIATION_INTERVAL_MS, 30 * 60 * 1000),
+  reconciliationIntervalMs: nonNegativeInt(process.env.RECONCILIATION_INTERVAL_MS, 10 * 60 * 1000),
   watchStabilityMs: positiveInt(process.env.WATCH_STABILITY_MS, 1500),
   watchPolling: process.env.WATCH_BACKEND === 'polling',
   watchPollingInterval: positiveInt(process.env.WATCH_POLLING_INTERVAL, 500),
-  corsOrigin: process.env.CORS_ORIGIN || '*'
+  corsOrigin: process.env.CORS_ORIGIN || '*',
+  mysqlHost: process.env.MYSQL_HOST || '',
+  mysqlPort: positiveInt(process.env.MYSQL_PORT, 3306),
+  mysqlDatabase: process.env.MYSQL_DATABASE || 'image_depot',
+  mysqlUser: process.env.MYSQL_USER || 'image_depot',
+  mysqlPassword: process.env.MYSQL_PASSWORD || '',
+  mysqlConnectionLimit: boundedInt(process.env.MYSQL_CONNECTION_LIMIT, 10, 2, 64),
+  mysqlConnectTimeoutMs: positiveInt(process.env.MYSQL_CONNECT_TIMEOUT_MS, 10000),
+  mysqlSsl: booleanValue(process.env.MYSQL_SSL, false),
+  imageDeleteConfirmMs: positiveInt(process.env.IMAGE_DELETE_CONFIRM_MS, 1500)
 });
 
 export const directories = Object.freeze({

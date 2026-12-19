@@ -50,6 +50,11 @@ export function createHttpServer(library, options = {}) {
       sendJson(response, 200, library.getStats());
       return;
     }
+    if (!library.initialized) {
+      sendJson(response, 503, { error: 'ImageDepot is not ready; check repair and startup logs.' });
+      return;
+    }
+
     if (url.pathname !== '/api/random' && url.pathname !== '/random') {
       logger?.debug('HTTP route not found', { path: url.pathname });
       sendJson(response, 404, { error: 'Not found.' });
@@ -71,6 +76,7 @@ export function createHttpServer(library, options = {}) {
           response.setHeader('X-Image-ID', String(image.id));
           response.setHeader('X-Image-Type', image.type);
           response.setHeader('X-Image-Key', `${image.type}:${image.id}`);
+          if (image.imageUid || image.uid) response.setHeader('X-Image-UID', String(image.imageUid || image.uid));
           response.setHeader('Vary', 'User-Agent');
           if (request.method === 'HEAD') {
             response.end();
@@ -81,13 +87,26 @@ export function createHttpServer(library, options = {}) {
           stream.on('error', async (error) => {
             if (!response.headersSent) sendJson(response, 500, { error: 'Unable to read image.' });
             else response.destroy(error);
-            logger?.error('Image stream failed; removing missing index record', { image: `${image.type}/${image.id}`, error: error.message });
-            await library.removeMissingImage(image.type, image.id).catch(() => {});
+            if (error.code === 'ENOENT') {
+              logger?.warn('Managed image is missing; scheduling integrity repair', { image: `${image.type}/${image.id}` });
+              if (typeof library.handleMissingImage === 'function') {
+                await library.handleMissingImage(image.type, image.id).catch(() => {});
+              } else if (typeof library.removeMissingImage === 'function') {
+                await Promise.resolve(library.removeMissingImage(image.type, image.id)).catch(() => {});
+              }
+            } else {
+              logger?.error('Image stream failed without removing the index record', { image: `${image.type}/${image.id}`, error: error.message, code: error.code });
+            }
           });
           stream.pipe(response);
           return;
-        } catch {
-          await library.removeMissingImage(image.type, image.id);
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+          if (typeof library.handleMissingImage === 'function') {
+            await library.handleMissingImage(image.type, image.id);
+          } else if (typeof library.removeMissingImage === 'function') {
+            await Promise.resolve(library.removeMissingImage(image.type, image.id));
+          }
           image = library.pickRandom(type);
         }
       }

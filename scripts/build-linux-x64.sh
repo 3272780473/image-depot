@@ -22,15 +22,16 @@ rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/app" "$OUT/data/images/UP" "$OUT/data/images/PC" "$OUT/data/images/PE" "$OUT/data/images/error" "$OUT/data/logs"
 
 cp "$(command -v node)" "$OUT/bin/node"
-cp -R src node_modules package.json "$OUT/app/"
+cp -R src scripts node_modules package.json "$OUT/app/"
 cp .env.example "$OUT/.env.example"
 cp scripts/launch-portable.sh "$OUT/image-depot"
 chmod 755 "$OUT/bin/node" "$OUT/image-depot"
 
 cat > "$OUT/BUILD-INFO.txt" <<INFO
-ImageDepot $VERSION
+ImageDepot $VERSION LTS
 Target: Linux x86_64
 Runtime: bundled Node.js $(node --version)
+Database: MySQL 8.0+ (MySQL 8.4 recommended)
 Native image dependency: Sharp for Linux x64 glibc
 Host Node.js installation: not required
 INFO

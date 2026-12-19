@@ -13,6 +13,25 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: image_depot_ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: image_depot_ci
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,25 +49,30 @@ jobs:
         run: docker run --rm --user 0:0 -v "${{ github.workspace }}:/workspace" -w /workspace node:24-bookworm-slim sh scripts/build-linux-x64.sh
       - name: Build Docker image for runtime smoke test
         run: docker build --build-arg NODE_IMAGE=node:24-bookworm-slim -t image-depot:test .
-      - name: Smoke-test Docker runtime
+      - name: Smoke-test Docker runtime with MySQL
         run: |
-          docker run --rm -d --name image-depot-docker-smoke -p 39172:3000 --tmpfs /data:rw,size=100m,uid=1000,gid=1000 -e LOG_LEVEL=off image-depot:test
+          docker run --rm -d --network host --name image-depot-docker-smoke --tmpfs /data:rw,size=100m,uid=1000,gid=1000 \
+            -e HOST=127.0.0.1 -e PORT=39172 -e MYSQL_HOST=127.0.0.1 \
+            -e MYSQL_DATABASE=image_depot_ci -e MYSQL_USER=root -e MYSQL_PASSWORD=root \
+            -e LOG_LEVEL=off image-depot:test
           trap 'docker stop image-depot-docker-smoke >/dev/null 2>&1 || true' EXIT
-          for attempt in $(seq 1 30); do
+          for attempt in $(seq 1 45); do
             if curl -fsS http://127.0.0.1:39172/healthz > /tmp/image-depot-docker-health.json; then
               break
             fi
             sleep 1
           done
           grep -q '"status":"ok"' /tmp/image-depot-docker-health.json
-      - name: Smoke-test portable x86_64 runtime
+      - name: Smoke-test portable x86_64 runtime with MySQL
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/image-depot-portable-data"
-          DATA_DIR="$RUNNER_TEMP/image-depot-portable-data" HOST=127.0.0.1 PORT=39173 LOG_LEVEL=off dist/image-depot-linux-x86_64/image-depot > "$RUNNER_TEMP/image-depot-portable.log" 2>&1 &
+          DATA_DIR="$RUNNER_TEMP/image-depot-portable-data" HOST=127.0.0.1 PORT=39173 \
+            MYSQL_HOST=127.0.0.1 MYSQL_DATABASE=image_depot_ci MYSQL_USER=root MYSQL_PASSWORD=root LOG_LEVEL=off \
+            dist/image-depot-linux-x86_64/image-depot > "$RUNNER_TEMP/image-depot-portable.log" 2>&1 &
           PID=$!
           trap 'kill "$PID" >/dev/null 2>&1 || true; wait "$PID" >/dev/null 2>&1 || true' EXIT
-          for attempt in $(seq 1 30); do
+          for attempt in $(seq 1 45); do
             if curl -fsS http://127.0.0.1:39173/healthz > "$RUNNER_TEMP/image-depot-portable-health.json"; then
               break
             fi
@@ -93,7 +117,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
-          name: ImageDepot v${{ steps.version.outputs.version }}
+          name: ImageDepot v${{ steps.version.outputs.version }} LTS
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: dist/image-depot-linux-x86_64-v*.tar.gz
