@@ -13,7 +13,7 @@
 - `/healthz` 会暴露服务就绪状态。
 - `CORS_ORIGIN` 只影响浏览器跨域读取，不会阻止 curl、脚本或其他非浏览器客户端访问。
 
-因此，内网管理用途应通过 EasyTier/VPN、来源 IP 白名单或反向代理认证限制访问。若决定公开图片 API，应明确接受图片和统计数据对所有访客可见，并在代理层设置限流和流量策略。
+因此，内网管理用途应通过 EasyTier/VPN、来源 IP 白名单或反向代理认证限制访问。若公开图片 API，应明确接受图片和统计数据对所有访客可见。是否设置限流由服务运营方决定，不是 API 身份认证要求。
 
 ## 2. Docker 端口默认仅绑定本机
 
@@ -69,12 +69,9 @@ ss -lnt
 
 ## 4. OpenResty 反向代理
 
-建议由 OpenResty 负责 HTTPS、来源访问控制和请求限流。以下为配置结构示例；请将域名、证书路径和允许访问的网络替换为真实值，并放入正确的 `http` / `server` 配置上下文。
+建议由 OpenResty 负责 HTTPS 反向代理。以下示例不启用限流，也不要求 API 身份认证；请将域名和证书路径替换为真实值，并放入正确的 `server` 配置上下文。
 
 ~~~nginx
-# 放在 http {} 中
-limit_req_zone $binary_remote_addr zone=image_depot_api:10m rate=10r/s;
-
 server {
     listen 443 ssl;
     server_name images.example.com;
@@ -89,8 +86,6 @@ server {
         # 私有服务可启用 allow/deny，仅放行 VPN 或内网网段
         # allow 100.64.0.0/10;
         # deny all;
-
-        limit_req zone=image_depot_api burst=30 nodelay;
 
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;

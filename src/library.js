@@ -12,6 +12,7 @@ import { createEmptyManifest } from './manifest.js';
 import { DailyLogger } from './logger.js';
 import { comparePixelImages, isReencodedDuplicate } from './pixel-compare.js';
 import { MySqlIndexStore } from './mysql-store.js';
+import { managedImagePath } from './path-security.js';
 
 const SUPPORTED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp', 'gif', 'avif', 'tiff']);
 const ID_WEBP_PATTERN = /^(\d+)\.webp$/i;
@@ -397,7 +398,10 @@ export class ImageLibrary {
           // A directory entry plus unchanged stat data avoids decoding and hashing
           // all 50k images on every periodic reconciliation pass.
           if (unchanged) {
-            found.set(key, old.ctimeMs === stat.ctimeMs ? old : { ...old, ctimeMs: stat.ctimeMs });
+            const canonicalFile = imageRelativePath(type, id);
+            found.set(key, old.file === canonicalFile && old.ctimeMs === stat.ctimeMs
+              ? old
+              : { ...old, file: canonicalFile, ctimeMs: stat.ctimeMs });
             continue;
           }
 
@@ -960,8 +964,18 @@ export class ImageLibrary {
 
   async inspectUpload(sourcePath) {
     if (!(await exists(sourcePath)) || isMarkedUploadFile(sourcePath)) return null;
-    const stat = await fs.stat(sourcePath);
-    if (!stat.isFile()) return null;
+    let stat;
+    try {
+      stat = await fs.lstat(sourcePath);
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    // Never let an UP symlink redirect image processing outside the upload tree.
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      this.logger.warn('Ignoring non-regular upload entry', { file: path.basename(sourcePath) });
+      return null;
+    }
     if (stat.size === 0) {
       await this.markUploadFile(sourcePath, 'EMPTY');
       return null;
@@ -1038,7 +1052,7 @@ export class ImageLibrary {
     if (similarMatch) {
       let match = similarMatch;
       if (this.config.duplicatePixelCompare !== false) {
-        const existingPath = path.join(this.directories.root, similarMatch.image.file || imageRelativePath(similarMatch.image.type, similarMatch.image.id));
+        const existingPath = managedImagePath(this.directories.root, similarMatch.image);
         try {
           if (await exists(existingPath)) {
             const pixelMetrics = await comparePixelImages(sourcePath, existingPath, {

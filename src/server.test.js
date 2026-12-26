@@ -1,9 +1,45 @@
 import test from 'node:test';
+import http from 'node:http';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHttpServer } from './server.js';
+
+
+test('malformed Host headers do not crash request handling or the server', async () => {
+  const server = createHttpServer({
+    initialized: true,
+    getStats: () => ({}),
+    pickRandom: () => null
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    const response = await new Promise((resolve, reject) => {
+      const request = http.request({
+        host: '127.0.0.1',
+        port: address.port,
+        path: '/healthz',
+        method: 'GET',
+        headers: { host: '[' }
+      }, resolve);
+      request.once('error', reject);
+      request.end();
+    });
+    assert.equal(response.statusCode, 200);
+    response.resume();
+    await new Promise((resolve, reject) => {
+      response.once('end', resolve);
+      response.once('error', reject);
+    });
+
+    const followUp = await fetch(`http://127.0.0.1:${address.port}/healthz`);
+    assert.equal(followUp.status, 200);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
 
 test('random endpoint disables HTTP and CDN caching', async () => {
   const library = {
@@ -58,7 +94,7 @@ test('random endpoint returns category-qualified identity for overlapping numeri
   const library = {
     initialized: true,
     getStats: () => ({ total: 2, PC: 1, PE: 1, pending: 0, nextIds: { PC: 1002, PE: 1002 } }),
-    pickRandom: (type) => ({ id: 1001, type, imageUid: `stable-${type.toLowerCase()}-uid`, file: `${type}/1001.webp`, size: type === 'PC' ? pc.length : pe.length }),
+    pickRandom: (type) => ({ id: 1001, type, imageUid: `stable-${type.toLowerCase()}-uid`, file: '../../../../outside.webp', size: type === 'PC' ? pc.length : pe.length }),
     removeMissingImage: async () => {}
   };
   const server = createHttpServer(library, { directories: { root } });
