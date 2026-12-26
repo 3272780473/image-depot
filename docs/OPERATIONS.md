@@ -5,6 +5,8 @@
 - MySQL 8.0+ is required; MySQL 8.4 LTS is recommended.
 - Configure MYSQL_HOST, MYSQL_PORT, MYSQL_DATABASE, MYSQL_USER and MYSQL_PASSWORD.
 - Use a dedicated database and least-privilege account.
+- Prefer TLS with a trusted CA and a server certificate containing the correct SAN for MYSQL_HOST.
+- If TLS identity validation is unavailable for a MySQL auto-generated certificate, ImageDepot can pin the MySQL caching_sha2_password RSA public key with MYSQL_SERVER_PUBLIC_KEY_BASE64. Encode the server's public_key.pem as a single-line base64 value. This pins password exchange only; it does not encrypt SQL traffic. Use it only over an encrypted private network, and never enable arbitrary public-key retrieval.
 - Run one writable ImageDepot instance per library/database. Multiple writers sharing a data directory are not supported.
 - Keep the image directories on persistent storage. MySQL stores metadata, hashes, IDs and task state; it does not store image BLOBs.
 
