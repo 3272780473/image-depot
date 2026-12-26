@@ -601,3 +601,23 @@ test('reserves the smallest free PC and PE IDs from incremental sets', async () 
     await fs.rm(fixture.dataDir, { recursive: true, force: true });
   }
 });
+
+test('does not follow symbolic links in the UP directory', async () => {
+  const fixture = await createFixture();
+  try {
+    const outside = path.join(fixture.dataDir, 'outside.png');
+    const link = path.join(fixture.directories.upload, 'linked-image.png');
+    await sharp(svgImage('PC')).png().toFile(outside);
+    await fs.symlink(outside, link);
+
+    const inspection = await fixture.library.inspectUpload(link);
+    assert.equal(inspection, null);
+    assert.equal(fixture.library.manifest.images.length, 0);
+    assert.equal((await fs.lstat(link)).isSymbolicLink(), true);
+    assert.equal((await sharp(outside).metadata()).format, 'png');
+  } finally {
+    await fixture.library.close();
+    await fs.rm(fixture.dataDir, { recursive: true, force: true });
+  }
+});
+
