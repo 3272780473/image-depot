@@ -1,6 +1,6 @@
 # ImageDepot
 
-**ImageDepot 2.0.2 LTS** is a filesystem-backed image ingestion, deduplication, WebP processing and random-image API service. Image bytes remain ordinary files. MySQL 8 is the authoritative runtime index for image metadata, upload transactions, stable identities, numbering and repair journals.
+**ImageDepot 2.0.3 LTS** is a filesystem-backed image ingestion, deduplication, WebP processing and random-image API service. Image bytes remain ordinary files. MySQL 8 is the authoritative runtime index for image metadata, upload transactions, stable identities, numbering and repair journals.
 
 - [中文文档](README.md)
 - [API reference](docs/API.md)

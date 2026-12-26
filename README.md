@@ -1,6 +1,6 @@
 # ImageDepot
 
-**ImageDepot 2.0.2 LTS** 是面向长期运行的图片接收、去重、WebP 处理和随机图片 API 服务。图片文件保存在普通目录中，MySQL 8 负责正式索引、上传事务、永久图片身份、编号维护和修复任务。
+**ImageDepot 2.0.3 LTS** 是面向长期运行的图片接收、去重、WebP 处理和随机图片 API 服务。图片文件保存在普通目录中，MySQL 8 负责正式索引、上传事务、永久图片身份、编号维护和修复任务。
 
 - [English documentation](README_EN.md)
 - [API reference](docs/API.md)
