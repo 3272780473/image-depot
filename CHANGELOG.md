@@ -2,13 +2,14 @@
 
 All notable changes to ImageDepot are documented here.
 
-## [Unreleased]
+## [2.0.3] - 2026-12-26
 
 ### Security
 
 - Ignore client-controlled Host headers when parsing request URLs, preventing malformed Host values from crashing the async HTTP handler.
 - Derive managed image paths only from validated PC/PE categories and numeric IDs; reject symlinked managed paths and UP symlink inputs.
 - Add regression tests for malformed Host headers, path traversal metadata and symlinked image paths.
+
 
 ## [2.0.2] - 2026-12-26
 
