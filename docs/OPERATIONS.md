@@ -136,12 +136,29 @@ The export is a JSON v2-compatible manifest containing images, pending records a
 ## Docker
 
 ~~~bash
+umask 077
 cp .env.example .env
+chmod 600 .env
 # Configure MySQL connectivity and credentials.
 mkdir -p data/images/{UP,PC,PE,error} data/logs
+docker compose -f docker-compose.ghcr.yml config
 docker compose -f docker-compose.ghcr.yml up -d
 docker compose -f docker-compose.ghcr.yml logs -f image-depot
 ~~~
+
+The Compose files publish the API on `127.0.0.1` by default using `BIND_ADDRESS`. This is the recommended setting when OpenResty runs on the same host. For a reverse proxy on another machine, bind only to a private LAN/EasyTier address and restrict the source address with the host firewall. Do not set `BIND_ADDRESS=0.0.0.0` unless an independent firewall policy blocks all unintended sources.
+
+The container also runs with a read-only root filesystem, a size-limited `/tmp` tmpfs, all Linux capabilities dropped, `no-new-privileges`, an init process and a PID limit. Persistent writes are limited to the mounted `/data` directory. Ensure the host data directory is writable by the image's unprivileged `node` user before starting the service.
+
+After startup, verify locally:
+
+~~~bash
+curl -fsS http://127.0.0.1:3000/healthz
+docker compose -f docker-compose.ghcr.yml ps
+ss -lnt
+~~~
+
+The listening socket should be bound to the configured private host address (127.0.0.1 by default), not a public interface. See [Security hardening guide](SECURITY-HARDENING.md) for reverse-proxy, MySQL, firewall and backup guidance.
 
 In Docker, DATA_DIR=/data. MYSQL_HOST must be reachable from the container. 127.0.0.1 points to the container itself unless MySQL shares that network namespace.
 
