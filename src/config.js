@@ -84,6 +84,7 @@ export const config = Object.freeze({
   mysqlConnectionLimit: boundedInt(process.env.MYSQL_CONNECTION_LIMIT, 10, 2, 64),
   mysqlConnectTimeoutMs: positiveInt(process.env.MYSQL_CONNECT_TIMEOUT_MS, 10000),
   mysqlSsl: booleanValue(process.env.MYSQL_SSL, false),
+  mysqlServerPublicKeyBase64: process.env.MYSQL_SERVER_PUBLIC_KEY_BASE64 || '',
   imageDeleteConfirmMs: positiveInt(process.env.IMAGE_DELETE_CONFIRM_MS, 1500)
 });
 

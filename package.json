@@ -1,6 +1,6 @@
 {
   "name": "image-depot",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "private": false,
   "description": "A MySQL-indexed filesystem image ingestion, integrity repair and delivery service.",
   "type": "module",

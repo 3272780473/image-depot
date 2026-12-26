@@ -1,6 +1,6 @@
 # ImageDepot
 
-**ImageDepot 2.0.1 LTS** is a filesystem-backed image ingestion, deduplication, WebP processing and random-image API service. Image bytes remain ordinary files. MySQL 8 is the authoritative runtime index for image metadata, upload transactions, stable identities, numbering and repair journals.
+**ImageDepot 2.0.2 LTS** is a filesystem-backed image ingestion, deduplication, WebP processing and random-image API service. Image bytes remain ordinary files. MySQL 8 is the authoritative runtime index for image metadata, upload transactions, stable identities, numbering and repair journals.
 
 - [中文文档](README.md)
 - [API reference](docs/API.md)
@@ -152,7 +152,7 @@ npm ci
 npm run build:linux:x64
 ~~~
 
-Extract dist/image-depot-linux-x86_64-v2.0.1.tar.gz, copy .env.example to .env, configure MySQL and run ./image-depot.
+Extract dist/image-depot-linux-x86_64-v2.0.2.tar.gz, copy .env.example to .env, configure MySQL and run ./image-depot.
 
 ## Upgrade from 1.4.0
 
