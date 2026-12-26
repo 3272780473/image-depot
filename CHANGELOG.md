@@ -2,6 +2,21 @@
 
 All notable changes to ImageDepot are documented here.
 
+## [Unreleased]
+
+### Security
+
+- Bind Docker-published API ports to the host loopback address by default; document safe private-interface overrides for remote reverse proxies.
+- Harden both Compose variants with a read-only container root filesystem, a bounded temporary filesystem, dropped Linux capabilities, no-new-privileges, an init process and a PID limit.
+- Reduce CI permissions to read-only, replace lockfile-mutating `npm install` with deterministic `npm ci`, and remove automatic commits/pushes from pull-request workflows.
+- Scope GHCR and release write permissions to the publishing job; refresh GitHub Actions to supported Node.js 24-compatible major versions.
+- Add CodeQL analysis and weekly Dependabot updates for npm, Docker and GitHub Actions.
+
+### Documentation
+
+- Add a security hardening guide covering the unauthenticated read-only API, reverse-proxy access control, MySQL TLS/network restrictions, environment-file permissions and coordinated backups.
+- Update README, operations guidance and the security policy with the safer deployment defaults.
+
 ## [2.0.0] - 2026-12-19
 
 ### First LTS release
