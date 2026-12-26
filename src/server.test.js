@@ -94,7 +94,7 @@ test('random endpoint returns category-qualified identity for overlapping numeri
   const library = {
     initialized: true,
     getStats: () => ({ total: 2, PC: 1, PE: 1, pending: 0, nextIds: { PC: 1002, PE: 1002 } }),
-    pickRandom: (type) => ({ id: 1001, type, imageUid: `stable-${type.toLowerCase()}-uid`, file: `${type}/1001.webp`, size: type === 'PC' ? pc.length : pe.length }),
+    pickRandom: (type) => ({ id: 1001, type, imageUid: `stable-${type.toLowerCase()}-uid`, file: '../../../../outside.webp', size: type === 'PC' ? pc.length : pe.length }),
     removeMissingImage: async () => {}
   };
   const server = createHttpServer(library, { directories: { root } });
