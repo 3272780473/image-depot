@@ -2,6 +2,18 @@
 
 All notable changes to ImageDepot are documented here.
 
+## [2.0.2] - 2026-12-26
+
+### Security
+
+- Support pinning the MySQL `caching_sha2_password` RSA public key through `MYSQL_SERVER_PUBLIC_KEY_BASE64`, avoiding unauthenticated public-key retrieval on non-TLS connections.
+- Validate the configured key as a PEM RSA public key before creating the connection pool.
+
+### Documentation and tests
+
+- Document the distinction between pinned RSA password exchange and full-connection TLS encryption.
+- Add unit tests for valid, malformed and non-RSA key input.
+
 ## [2.0.1] - 2026-12-26
 
 ### Security
