@@ -5,6 +5,7 @@
 - [English documentation](README_EN.md)
 - [API reference](docs/API.md)
 - [Operations guide](docs/OPERATIONS.md)
+- [Security hardening guide](docs/SECURITY-HARDENING.md)
 - [1.4.0 → 2.0.0 migration guide](docs/MIGRATION-2.0.0.md)
 - [LTS policy](docs/LTS.md)
 - [Changelog](CHANGELOG.md)
@@ -141,6 +142,8 @@ cp .env.example .env
 docker compose -f docker-compose.ghcr.yml up -d
 docker compose -f docker-compose.ghcr.yml logs -f image-depot
 ~~~
+
+Docker 默认只在宿主机 `127.0.0.1:3000` 发布端口，适合同机 OpenResty 反向代理。若反向代理位于另一台设备，应将 `BIND_ADDRESS` 改为仅私有网络可达的宿主机地址，并用防火墙限制来源；不要直接将无认证 API 暴露到公网。容器启用只读根文件系统、临时 `/tmp`、删除 Linux capabilities 和 `no-new-privileges`。完整说明见 [安全加固部署指南](docs/SECURITY-HARDENING.md)。
 
 GHCR：ghcr.io/3272780473/image-depot。生产环境请固定发布标签或 Digest，不要依赖可变的 latest。
 
