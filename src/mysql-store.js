@@ -112,6 +112,34 @@ function key(type, id) {
   return type + ':' + Number(id);
 }
 
+export function decodePinnedServerPublicKey(encoded) {
+  if (encoded === undefined || encoded === null || String(encoded).trim() === '') return undefined;
+
+  const compact = String(encoded).trim().replace(/\\s+/g, '');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new Error('MYSQL_SERVER_PUBLIC_KEY_BASE64 must contain valid base64.');
+  }
+
+  const decoded = Buffer.from(compact, 'base64');
+  if (!decoded.length || decoded.toString('base64').replace(/=+$/, '') !== compact.replace(/=+$/, '')) {
+    throw new Error('MYSQL_SERVER_PUBLIC_KEY_BASE64 must contain valid base64.');
+  }
+
+  const pem = decoded.toString('utf8');
+  let publicKey;
+  try {
+    publicKey = crypto.createPublicKey(pem);
+  } catch {
+    throw new Error('MYSQL_SERVER_PUBLIC_KEY_BASE64 must decode to a valid PEM RSA public key.');
+  }
+
+  if (publicKey.type !== 'public' || publicKey.asymmetricKeyType !== 'rsa') {
+    throw new Error('The pinned MySQL server public key must be an RSA public key.');
+  }
+
+  return pem;
+}
+
 export class MySqlIndexStore {
   constructor(config) {
     this.config = config;
@@ -128,6 +156,8 @@ export class MySqlIndexStore {
       throw new Error('MySQL is required. Configure MYSQL_HOST, MYSQL_DATABASE, MYSQL_USER and MYSQL_PASSWORD.');
     }
 
+    const serverPublicKey = decodePinnedServerPublicKey(this.config.mysqlServerPublicKeyBase64);
+
     this.pool = mysql.createPool({
       host: this.config.mysqlHost,
       port: this.config.mysqlPort,
@@ -142,7 +172,8 @@ export class MySqlIndexStore {
       charset: 'utf8mb4',
       enableKeepAlive: true,
       decimalNumbers: true,
-      ssl: this.config.mysqlSsl ? {} : undefined
+      ssl: this.config.mysqlSsl ? {} : undefined,
+      serverPublicKey
     });
 
     await this.pool.query('SELECT 1');
