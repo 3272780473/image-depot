@@ -111,7 +111,8 @@ server {
 
 - 为 ImageDepot 建立专用数据库和专用账号，不要复用 root 或其他应用账号。
 - 仅允许 ImageDepot 主机连接 MySQL 3306；不要将数据库端口暴露到公网。
-- 同机或隔离可信私有网络可按内部安全策略决定是否启用 TLS；跨设备网络建议启用 `MYSQL_SSL=true`，并确保 MySQL 证书由运行环境信任的 CA 签发。
+- 优先使用 `MYSQL_SSL=true`，并确保服务端证书包含匹配 `MYSQL_HOST` 的 SAN，客户端信任其 CA。
+- 某些 MySQL 8.4 自动生成的服务端证书没有可验证的主机 SAN。此时不要关闭 TLS 证书校验，也不要使用任意公钥在线获取。ImageDepot 2.0.2 支持通过 `MYSQL_SERVER_PUBLIC_KEY_BASE64` 固定 MySQL 的 `caching_sha2_password` RSA 公钥（将服务器 `public_key.pem` 内容做单行 base64 编码）。这只固定认证阶段的密码加密公钥，不会加密后续 SQL 流量；仅在确认 EasyTier/VPN 对等链路加密已启用时使用。具备正确 SAN 的 TLS 仍是首选。
 - 数据库账号只授予应用数据库范围内的 `SELECT`、`INSERT`、`UPDATE`、`DELETE`、`CREATE`、`ALTER` 和 `INDEX` 权限，不授予全局权限。
 
 示例中的来源主机必须替换成 ImageDepot 实际源地址；远程 TLS 部署可进一步要求 SSL：
