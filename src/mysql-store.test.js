@@ -5,7 +5,34 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import mysql from 'mysql2/promise';
-import { MySqlIndexStore } from './mysql-store.js';
+import { MySqlIndexStore, decodePinnedServerPublicKey } from './mysql-store.js';
+
+test('decodes a pinned RSA public key from base64', () => {
+  const { publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+  });
+  const encoded = Buffer.from(publicKey, 'utf8').toString('base64');
+  assert.equal(decodePinnedServerPublicKey(encoded), publicKey);
+});
+
+test('rejects malformed or non-RSA pinned server keys', () => {
+  assert.throws(() => decodePinnedServerPublicKey('not-base64!'), /valid base64/);
+  assert.throws(
+    () => decodePinnedServerPublicKey(Buffer.from('not a PEM key').toString('base64')),
+    /valid PEM RSA public key/
+  );
+
+  const { publicKey } = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+  });
+  assert.throws(
+    () => decodePinnedServerPublicKey(Buffer.from(publicKey).toString('base64')),
+    /must be an RSA public key/
+  );
+});
 
 const enabled = Boolean(process.env.MYSQL_HOST && process.env.MYSQL_PASSWORD);
 
