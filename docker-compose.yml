@@ -5,8 +5,17 @@ services:
       dockerfile: Dockerfile
     container_name: image-depot
     restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
     ports:
-      - "${PORT:-3000}:${PORT:-3000}"
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:${PORT:-3000}"
     environment:
       HOST: "${HOST:-0.0.0.0}"
       PORT: "${PORT:-3000}"
