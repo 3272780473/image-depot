@@ -115,7 +115,7 @@ function key(type, id) {
 export function decodePinnedServerPublicKey(encoded) {
   if (encoded === undefined || encoded === null || String(encoded).trim() === '') return undefined;
 
-  const compact = String(encoded).trim().replace(/\\s+/g, '');
+  const compact = String(encoded).trim().replace(/\s+/g, '');
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
     throw new Error('MYSQL_SERVER_PUBLIC_KEY_BASE64 must contain valid base64.');
   }
