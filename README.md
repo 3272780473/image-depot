@@ -1,6 +1,6 @@
 # ImageDepot
 
-**ImageDepot 2.0.0 LTS** 是面向长期运行的图片接收、去重、WebP 处理和随机图片 API 服务。图片文件保存在普通目录中，MySQL 8 负责正式索引、上传事务、永久图片身份、编号维护和修复任务。
+**ImageDepot 2.0.1 LTS** 是面向长期运行的图片接收、去重、WebP 处理和随机图片 API 服务。图片文件保存在普通目录中，MySQL 8 负责正式索引、上传事务、永久图片身份、编号维护和修复任务。
 
 - [English documentation](README_EN.md)
 - [API reference](docs/API.md)
@@ -10,7 +10,7 @@
 - [LTS policy](docs/LTS.md)
 - [Changelog](CHANGELOG.md)
 
-## 2.0.0 LTS
+## 2.0.x LTS
 
 第一个长期支持版本，支持期至 **2027-12-19**。LTS 期间优先提供关键缺陷修复、安全修复、数据完整性修复和兼容性维护；新功能可能进入后续功能版本。
 
@@ -156,7 +156,7 @@ npm ci
 npm run build:linux:x64
 ~~~
 
-解压生成的 dist/image-depot-linux-x86_64-v2.0.0.tar.gz，编辑包内 .env.example 的副本为 .env，配置 MySQL 后运行 ./image-depot。
+解压生成的 dist/image-depot-linux-x86_64-v2.0.1.tar.gz，编辑包内 .env.example 的副本为 .env，配置 MySQL 后运行 ./image-depot。
 
 ## 从 1.4.0 升级
 
