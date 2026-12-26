@@ -1,8 +1,7 @@
 import http from 'node:http';
-import fs from 'node:fs';
-import path from 'node:path';
 import { config, directories } from './config.js';
 import { normalizeRequestedType } from './classifier.js';
+import { openManagedImage } from './path-security.js';
 
 function noCacheHeaders(response) {
   response.setHeader('Cache-Control', 'no-store, no-cache, max-age=0, must-revalidate');
@@ -37,7 +36,15 @@ export function createHttpServer(library, options = {}) {
       return;
     }
 
-    const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
+    let url;
+    try {
+      // Do not use the client-controlled Host header as a URL base. A malformed
+      // Host used to make URL construction throw from this async request handler.
+      url = new URL(request.url || '/', 'http://localhost');
+    } catch {
+      sendJson(response, 400, { error: 'Bad request URL.' });
+      return;
+    }
     logger?.trace('HTTP request received', { method: request.method, path: url.pathname, remoteAddress: request.socket.remoteAddress });
     if (url.pathname === '/healthz') {
       sendJson(response, library.initialized ? 200 : 503, {
@@ -66,12 +73,17 @@ export function createHttpServer(library, options = {}) {
       const type = normalizeRequestedType(url.searchParams.get('type') || 'auto', request.headers['user-agent'] || '');
       let image = library.pickRandom(type);
       for (let attempt = 0; image && attempt < 3; attempt += 1) {
-        const absolutePath = path.join(imageDirectories.root, image.file);
+        let fileHandle = null;
         try {
-          await fs.promises.access(absolutePath);
+          // The database file_path is metadata, not an authority for filesystem
+          // access. Resolve from the validated category + numeric ID instead.
+          const opened = await openManagedImage(imageDirectories.root, image);
+          fileHandle = opened.handle;
+          const stat = opened.stat;
+
           response.statusCode = 200;
           response.setHeader('Content-Type', 'image/webp');
-          response.setHeader('Content-Length', String(image.size));
+          response.setHeader('Content-Length', String(stat.size));
           response.setHeader('Content-Disposition', `inline; filename="${image.type}-${image.id}.webp"`);
           response.setHeader('X-Image-ID', String(image.id));
           response.setHeader('X-Image-Type', image.type);
@@ -79,11 +91,15 @@ export function createHttpServer(library, options = {}) {
           if (image.imageUid || image.uid) response.setHeader('X-Image-UID', String(image.imageUid || image.uid));
           response.setHeader('Vary', 'User-Agent');
           if (request.method === 'HEAD') {
+            await fileHandle.close();
+            fileHandle = null;
             response.end();
             return;
           }
+
           logger?.debug('Random image served', { image: `${image.type}/${image.id}`, path: url.pathname });
-          const stream = fs.createReadStream(absolutePath);
+          const stream = fileHandle.createReadStream();
+          fileHandle = null; // The stream owns the descriptor and closes it.
           stream.on('error', async (error) => {
             if (!response.headersSent) sendJson(response, 500, { error: 'Unable to read image.' });
             else response.destroy(error);
@@ -101,13 +117,23 @@ export function createHttpServer(library, options = {}) {
           stream.pipe(response);
           return;
         } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-          if (typeof library.handleMissingImage === 'function') {
-            await library.handleMissingImage(image.type, image.id);
-          } else if (typeof library.removeMissingImage === 'function') {
-            await Promise.resolve(library.removeMissingImage(image.type, image.id));
+          if (fileHandle) await fileHandle.close().catch(() => {});
+          if (error.code === 'ENOENT') {
+            if (typeof library.handleMissingImage === 'function') {
+              await library.handleMissingImage(image.type, image.id);
+            } else if (typeof library.removeMissingImage === 'function') {
+              await Promise.resolve(library.removeMissingImage(image.type, image.id));
+            }
+            image = library.pickRandom(type);
+            continue;
           }
-          image = library.pickRandom(type);
+          logger?.error('Managed image could not be safely opened', {
+            image: `${image.type}/${image.id}`,
+            error: error.message,
+            code: error.code
+          });
+          sendJson(response, 500, { error: 'Unable to read image.' });
+          return;
         }
       }
       sendJson(response, 404, { error: `No images available for ${type}.` });
